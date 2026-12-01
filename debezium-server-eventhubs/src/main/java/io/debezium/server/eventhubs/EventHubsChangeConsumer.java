@@ -90,6 +90,11 @@ public class EventHubsChangeConsumer extends BaseChangeConsumer
         configuredPartitionKey = config.getConfiguredPartitionKey();
         if (configuredPartitionId.isEmpty() && configuredPartitionKey.isEmpty()) {
             dynamicPartitionRoutingStrategy = DynamicPartitionRoutingStrategy.fromString(config.getDynamicPartitionRouting());
+            LOGGER.info("Using dynamic partition routing '{}'", dynamicPartitionRoutingStrategy);
+        }
+        else {
+            LOGGER.info("Using the configured partition {}, dynamic partition routing is not used",
+                    configuredPartitionId.isEmpty() ? "key" : "ID");
         }
         hashMessageFunction = Optional.ofNullable(config.getHashMessageKeyFunction()).map(HashFunction::fromString);
 
@@ -97,7 +102,8 @@ public class EventHubsChangeConsumer extends BaseChangeConsumer
 
         try {
             producer = new EventHubClientBuilder().connectionString(finalConnectionString).buildProducerClient();
-            batchManager = new BatchManager(producer, configuredPartitionId, configuredPartitionKey, config.getMaxBatchSize());
+            batchManager = new BatchManager(producer, configuredPartitionId, configuredPartitionKey, config.getMaxBatchSize(),
+                    dynamicPartitionRoutingStrategy);
         }
         catch (Exception e) {
             throw new DebeziumException(e);
@@ -198,6 +204,8 @@ public class EventHubsChangeConsumer extends BaseChangeConsumer
                         case PARTITIONID:
                             targetPartitionId = record.partition();
                             break;
+                        // Takes the key and partition from the record like DEFAULT, only the batching of keys differs
+                        case KEYPARTITION:
                         default:
                             if (record.key() != null) {
                                 dynamicPartitionKey = getPartitionKey(record);
@@ -210,7 +218,12 @@ public class EventHubsChangeConsumer extends BaseChangeConsumer
 
                 try {
                     if (dynamicPartitionKey != null) {
-                        batchManager.sendEventWithDynamicPartitionKey(eventData, dynamicPartitionKey);
+                        if (dynamicPartitionRoutingStrategy == DynamicPartitionRoutingStrategy.KEYPARTITION) {
+                            batchManager.sendEventToPartitionForKey(eventData, recordIndex, dynamicPartitionKey);
+                        }
+                        else {
+                            batchManager.sendEventWithDynamicPartitionKey(eventData, dynamicPartitionKey);
+                        }
                     }
                     else {
                         // Check that the target partition exists.

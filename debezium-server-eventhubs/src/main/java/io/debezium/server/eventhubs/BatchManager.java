@@ -6,11 +6,13 @@
 package io.debezium.server.eventhubs;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.azure.core.amqp.AmqpMessageConstant;
 import com.azure.messaging.eventhubs.EventData;
 import com.azure.messaging.eventhubs.EventHubProducerClient;
 import com.azure.messaging.eventhubs.models.CreateBatchOptions;
@@ -25,9 +27,13 @@ public class BatchManager {
     private final String configuredPartitionId;
     private final String configuredPartitionKey;
     private final Integer maxBatchSize;
+    private final DynamicPartitionRoutingStrategy dynamicPartitionRoutingStrategy;
 
     static final Integer BATCH_INDEX_FOR_NO_PARTITION_ID = -1;
     static final Integer BATCH_INDEX_FOR_PARTITION_KEY = 0;
+
+    // The limit that the SDK applies to the partition key of a batch, but not to the keys of individual events
+    static final int MAX_PARTITION_KEY_LENGTH = 128;
 
     // Prepare CreateBatchOptions for N partitions
     private final Map<Integer, CreateBatchOptions> batchOptions = new HashMap<>();
@@ -35,12 +41,17 @@ public class BatchManager {
 
     private final Map<String, EventDataBatchProxy> dynamicPartitionKeyBatches = new HashMap<>();
 
+    // Only used with KEYPARTITION
+    private final PartitionList partitionList = new PartitionList();
+
     public BatchManager(EventHubProducerClient producer, String configurePartitionId,
-                        String configuredPartitionKey, Integer maxBatchSize) {
+                        String configuredPartitionKey, Integer maxBatchSize,
+                        DynamicPartitionRoutingStrategy dynamicPartitionRoutingStrategy) {
         this.producer = producer;
         this.configuredPartitionId = configurePartitionId;
         this.configuredPartitionKey = configuredPartitionKey;
         this.maxBatchSize = maxBatchSize;
+        this.dynamicPartitionRoutingStrategy = dynamicPartitionRoutingStrategy;
     }
 
     public void initializeBatch() {
@@ -74,7 +85,13 @@ public class BatchManager {
         }
         batchOptions.put(BATCH_INDEX_FOR_NO_PARTITION_ID, op);
 
-        producer.getPartitionIds().stream().forEach(partitionId -> {
+        // Choosing partitions for keys must use the same partitions as the batches, so look them up only once per poll
+        final List<String> partitionIds = producer.getPartitionIds().stream().toList();
+        if (dynamicPartitionRoutingStrategy == DynamicPartitionRoutingStrategy.KEYPARTITION) {
+            partitionList.update(partitionIds);
+        }
+
+        partitionIds.forEach(partitionId -> {
             CreateBatchOptions createBatchOptionsForPartitionId = new CreateBatchOptions().setPartitionId(partitionId);
             if (maxBatchSize != 0) {
                 createBatchOptionsForPartitionId.setMaximumSizeInBytes(maxBatchSize);
@@ -150,7 +167,7 @@ public class BatchManager {
      * This allows proper partitioning when no explicit partition ID or key is configured.
      */
     public void sendEventWithDynamicPartitionKey(EventData eventData, String partitionKey) {
-        String effectivePartitionKey = Strings.isNullOrBlank(partitionKey) ? "default" : partitionKey;
+        String effectivePartitionKey = getEffectivePartitionKey(partitionKey);
 
         EventDataBatchProxy batch = dynamicPartitionKeyBatches.get(effectivePartitionKey);
 
@@ -186,6 +203,24 @@ public class BatchManager {
                 throw new DebeziumException("Event data is too large to fit into batch");
             }
         }
+    }
+
+    public void sendEventToPartitionForKey(EventData eventData, Integer recordIndex, String partitionKey) {
+        final String effectivePartitionKey = getEffectivePartitionKey(partitionKey);
+        if (effectivePartitionKey.length() > MAX_PARTITION_KEY_LENGTH) {
+            throw new DebeziumException(String.format("Partition key has %d characters, but Event Hubs allows at most %d",
+                    effectivePartitionKey.length(), MAX_PARTITION_KEY_LENGTH));
+        }
+
+        // The key has to be set before the event is added to the batch so that it counts toward the batch size
+        eventData.getRawAmqpMessage().getMessageAnnotations()
+                .put(AmqpMessageConstant.PARTITION_KEY_ANNOTATION_NAME.getValue(), effectivePartitionKey);
+
+        sendEventToPartitionId(eventData, recordIndex, Integer.valueOf(partitionList.resolve(effectivePartitionKey)));
+    }
+
+    private static String getEffectivePartitionKey(String partitionKey) {
+        return Strings.isNullOrBlank(partitionKey) ? "default" : partitionKey;
     }
 
     private void emitBatchToEventHub(EventDataBatchProxy batch) {
