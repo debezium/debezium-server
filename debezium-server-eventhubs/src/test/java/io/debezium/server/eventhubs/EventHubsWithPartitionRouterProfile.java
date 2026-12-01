@@ -20,6 +20,8 @@ public class EventHubsWithPartitionRouterProfile implements QuarkusTestProfile {
         config.put("debezium.transforms.PartitionRouter.type", "io.debezium.transforms.partitions.PartitionRouting");
         config.put("debezium.transforms.PartitionRouter.partition.payload.fields", "source.db");
         config.put("debezium.transforms.PartitionRouter.partition.topic.num", "5");
+        // Records with a key would otherwise ignore the partition set by the transformation
+        config.put("debezium.sink.eventhubs.dynamicpartitionrouting", "partitionid");
 
         return config;
     }
