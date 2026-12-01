@@ -24,7 +24,7 @@
         <version.pulsar>4.2.5</version.pulsar>
         <version.milvus>2.5.17</version.milvus>
         <version.qdrant>1.14.0</version.qdrant>
-        <version.eventhubs>5.19.1</version.eventhubs>
+        <version.eventhubs>5.22.1</version.eventhubs>
         <version.pravega>0.13.0</version.pravega>
         <version.nats>2.26.4</version.nats>
         <version.stan>2.2.3</version.stan>

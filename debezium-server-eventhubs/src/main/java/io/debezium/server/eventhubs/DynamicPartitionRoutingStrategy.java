@@ -8,7 +8,8 @@ package io.debezium.server.eventhubs;
 public enum DynamicPartitionRoutingStrategy {
     DEFAULT,
     KEY,
-    PARTITIONID;
+    PARTITIONID,
+    KEYPARTITION;
 
     public static DynamicPartitionRoutingStrategy fromString(String value) {
         try {
