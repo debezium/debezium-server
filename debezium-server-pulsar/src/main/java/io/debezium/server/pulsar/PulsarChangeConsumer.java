@@ -15,6 +15,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Stream;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -165,6 +166,7 @@ public class PulsarChangeConsumer extends BaseChangeConsumer implements Debezium
     public void handle(CapturingEvents<BatchEvent> events)
             throws InterruptedException {
         final Map<String, Producer<?>> batchProducers = new HashMap<>();
+        final List<CompletableFuture<?>> pendingSends = new ArrayList<>(events.records().size());
 
         for (final BatchEvent record : events.records()) {
             LOGGER.trace("Received event '{}'", record);
@@ -186,37 +188,30 @@ public class PulsarChangeConsumer extends BaseChangeConsumer implements Debezium
                     .key(key)
                     .value(record.value());
 
-            // We will wait for the producers to flush instead of waiting for these individually
             try (Scope ignored = TracingUtil.tracingContext(record).makeCurrent()) {
-                message.sendAsync()
+                pendingSends.add(message.sendAsync()
                         .whenComplete((messageId, exception) -> {
                             if (exception == null) {
                                 LOGGER.trace("Sent message with id: {}", messageId);
-                                record.commit();
                             }
                             else {
                                 LOGGER.error("Failed to send record to " + record.destination() + " destination", exception);
                             }
-                        });
+                        }));
             }
         }
 
-        // Flush all producers asynchronously
-        // Waiting for the returned futures will wait until all messages have been successfully persisted.
-        CompletableFuture<Void> allProducersCompleted = CompletableFuture
-                .allOf(batchProducers
-                        .values()
-                        .stream()
-                        .map(Producer::flushAsync)
-                        .toArray(CompletableFuture[]::new));
+        final CompletableFuture<Void> batchPersisted = CompletableFuture.allOf(Stream.concat(
+                batchProducers.values().stream().map(Producer::flushAsync),
+                pendingSends.stream())
+                .toArray(CompletableFuture[]::new));
 
         try {
-            // Wait for all producers to complete the flush with timeout
             if (config.getTimeout() > 0) {
-                allProducersCompleted.get(config.getTimeout(), TimeUnit.MILLISECONDS);
+                batchPersisted.get(config.getTimeout(), TimeUnit.MILLISECONDS);
             }
             else {
-                allProducersCompleted.join();
+                batchPersisted.join();
             }
         }
         catch (CompletionException | ExecutionException | TimeoutException exception) {
@@ -224,6 +219,8 @@ public class PulsarChangeConsumer extends BaseChangeConsumer implements Debezium
             LOGGER.error("Failed to send batch", exception);
             throw new DebeziumException(exception);
         }
+
+        events.records().forEach(BatchEvent::commit);
     }
 
     @Override
