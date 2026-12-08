@@ -188,6 +188,26 @@ class ZerobusExactlyOnceStateTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
+    void sourceKeyTellsApartTheRecordsOfAnOpenLogReplicatorTransaction() {
+        // OpenLogReplicator: every record of a transaction has the transaction's SCN in "scn", an empty commit_scn and no
+        // txSeq; only scn_idx tells them apart.
+        final Map<String, Object> first = new java.util.HashMap<>();
+        first.put("commit_scn", null);
+        first.put("scn", "2995535");
+        first.put("scn_idx", 1L);
+        first.put("txId", "04001500b1010000");
+        final Map<String, Object> second = new java.util.HashMap<>(first);
+        second.put("scn_idx", 2L);
+        final Map<String, Object> nextTransaction = new java.util.HashMap<>(first);
+        nextTransaction.put("scn", "2995600");
+        assertThat(ZerobusChangeConsumer.sourceKey(event(first)))
+                .isEqualTo(ZerobusChangeConsumer.sourceKey(event(new java.util.HashMap<>(first))))
+                .isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(second)))
+                .isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(nextTransaction)));
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
     void recognizesAStreamStillHeldByAnEarlierSession() {
         assertThat(ZerobusChangeConsumer.isHeldByEarlierSession(new RuntimeException("wrapped", new RuntimeException(
                 "Persistent stream x is already open on this server; retry after the previous session closes. Error Code: 14006"))))
