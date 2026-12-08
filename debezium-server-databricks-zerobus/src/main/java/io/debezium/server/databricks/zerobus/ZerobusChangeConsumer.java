@@ -5,12 +5,19 @@
  */
 package io.debezium.server.databricks.zerobus;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.TreeMap;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -24,6 +31,7 @@ import org.eclipse.microprofile.config.ConfigProvider;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import com.databricks.zerobus.PersistentStreamBuilder;
 import com.databricks.zerobus.StreamConfigurationOptions;
 import com.databricks.zerobus.ZerobusJsonStream;
 import com.databricks.zerobus.ZerobusSdk;
@@ -52,10 +60,15 @@ import io.debezium.server.databricks.zerobus.metrics.ZerobusSinkMetrics;
  * resolved table name. The target table for a record is the mapped destination (topic) name, unless
  * a fully-qualified default table is configured via {@code debezium.sink.zerobus.table}.
  * <p>
- * Delivery is at-least-once: each contiguous table group is acknowledged before processing continues,
- * while source offsets are committed only after the whole batch succeeds. A later group failure can
- * therefore replay an earlier durable group. Deduplicate downstream using {@code idempotency_key}; the
+ * By default delivery is at-least-once: each contiguous table group is acknowledged before processing
+ * continues, while source offsets are committed only after the whole batch succeeds. A later group failure
+ * can therefore replay an earlier durable group. Deduplicate downstream using {@code idempotency_key}; the
  * readable Debezium source position remains available in {@code source_position}.
+ * <p>
+ * With {@code delivery.guarantee=exactly-once} the sink writes through Zerobus persistent streams, one per
+ * table, and keeps a small state log per table in {@code exactly.once.state.dir} (see
+ * {@link ZerobusExactlyOnceState}). When a stream is resumed after a restart, the server returns the last
+ * offset it committed, and the sink skips the replayed records that already landed in the table.
  */
 @Named("zerobus")
 @Dependent
@@ -83,6 +96,32 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     private ZerobusEnvelopeMapper envelopeMapper;
     private ZerobusEnvelopeSerializer<?> envelopeSerializer;
 
+    // Exactly-once delivery. Per table: the state log, the source keys of the records the server already
+    // has (with how many records had each key), and the offset the stream assigns to the next record.
+    private final Map<String, ZerobusExactlyOnceState> exactlyOnceStates = new HashMap<>();
+    private final Map<String, Map<String, Integer>> deliveredKeys = new HashMap<>();
+    private final Map<String, Long> nextOffsets = new HashMap<>();
+    // How long to wait between two attempts to resume a stream the server still holds for an earlier session.
+    long resumeRetryIntervalMs = 5_000L;
+    // How often the engine commits the source offsets: the source replays at most the records sent since then.
+    long offsetFlushIntervalMs = DEFAULT_OFFSET_FLUSH_INTERVAL_MS;
+    // Per table, since the stream was resumed: the replayed records the state did not know, since the last one it knew;
+    // and how many replayed records were written again because the state no longer kept their entries.
+    private final Map<String, Long> unknownReplayed = new HashMap<>();
+    final Map<String, Long> writtenAgain = new HashMap<>();
+    // Per table: how many entries were dropped while their records' offsets may not be committed, how many of them were
+    // reported, and when.
+    final Map<String, Long> droppedUncommitted = new HashMap<>();
+    private final Map<String, Long> reportedDroppedUncommitted = new HashMap<>();
+    private final Map<String, Long> lastDroppedUncommittedReportMillis = new HashMap<>();
+
+    private static final String OFFSET_FLUSH_INTERVAL_MS_PROP = "debezium.source.offset.flush.interval.ms";
+    private static final long DEFAULT_OFFSET_FLUSH_INTERVAL_MS = 60_000L;
+    // How long after an offset flush interval the offsets of a record may still not be committed: the engine commits them
+    // when a batch ends, and the record's own batch and the one that commits take some time.
+    private static final long OFFSET_COMMIT_GRACE_MS = 30_000L;
+    private static final long DROPPED_UNCOMMITTED_REPORT_INTERVAL_MS = 60_000L;
+
     /**
      * Lets a deployment supply its own {@link ZerobusSdk}, for example to point at a different
      * endpoint or to wrap the client, following the injection point the other Debezium Server sinks
@@ -106,6 +145,13 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         }
         else {
             this.sdk = new ZerobusSdk(config.getEndpoint(), config.getWorkspaceUrl());
+        }
+        if (config.isExactlyOnce()) {
+            offsetFlushIntervalMs = mpConfig.getOptionalValue(OFFSET_FLUSH_INTERVAL_MS_PROP, Long.class).orElse(DEFAULT_OFFSET_FLUSH_INTERVAL_MS);
+            LOGGER.info("Zerobus exactly-once delivery is enabled: the sink writes through persistent streams and keeps its state in '{}'. "
+                    + "The state keeps the last {} records of each table, which must cover the records a table receives between two "
+                    + "offset commits ({}={} ms)", config.getExactlyOnceStateDir(), config.getExactlyOnceRetainedRecords(),
+                    OFFSET_FLUSH_INTERVAL_MS_PROP, offsetFlushIntervalMs);
         }
         metrics.register();
         metrics.setConnected(true);
@@ -137,6 +183,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     public void close() {
         closeStreams(streams);
         closeStreams(envelopeStreams);
+        exactlyOnceStates.values().forEach(ZerobusExactlyOnceState::close);
         if (sdk != null) {
             sdk.close();
         }
@@ -157,6 +204,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     private void discardStreams(Map<String, ? extends ZerobusStreamHandle<?>> openStreams, Collection<String> tables) {
         for (String table : tables) {
             if (openStreams.remove(table) != null) {
+                forgetExactlyOnceStream(table);
                 metrics.streamClosed();
                 LOGGER.info("Dropped the Zerobus stream for table '{}' without closing it, because it holds records of a failed batch, "
                         + "which are sent again after a restart", table);
@@ -180,7 +228,16 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     @Override
     public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
         if (config.getPayloadMode() == ZerobusChangeConsumerConfig.PayloadMode.ENVELOPE) {
-            handleEnvelope(events);
+            if (config.isExactlyOnce()) {
+                handleEnvelopeExactlyOnce(envelopeSerializer, events);
+            }
+            else {
+                handleEnvelope(events);
+            }
+            return;
+        }
+        if (config.isExactlyOnce()) {
+            handleTypedExactlyOnce(events);
             return;
         }
         handleTyped(events);
@@ -275,6 +332,440 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         }
         evictStreamsAboveLimit();
         maybeLogMetrics();
+    }
+
+    /**
+     * A record to send in an exactly-once batch, already encoded for its stream.
+     */
+    private record PendingRecord<P>(P payload, String sourceKey, String operation, long sourceTsMs) {
+    }
+
+    /**
+     * Writes a typed batch through persistent streams, so that every record lands in its table exactly
+     * once. See {@link #writeExactlyOnce}.
+     */
+    private void handleTypedExactlyOnce(CapturingEvents<BatchEvent> events) {
+        final long batchStartMillis = System.currentTimeMillis();
+        final Map<String, List<PendingRecord<String>>> perTable = new LinkedHashMap<>();
+        int alreadyDelivered = 0;
+
+        for (BatchEvent record : events.records()) {
+            final String json = toZerobusJson(record, this::getString);
+            final String table = resolveTable(record.destination());
+            if (!isJsonObject(json) || table == null) {
+                metrics.recordSkipped();
+                LOGGER.trace("Skipping record for destination '{}' (table={}): {}", record.destination(), table, json);
+                continue;
+            }
+            // Opening the stream resumes it and reconciles the state, which tells which replayed records to skip.
+            stream(table);
+            final String sourceKey = sourceKey(record);
+            if (skipIfDelivered(table, sourceKey)) {
+                alreadyDelivered++;
+                metrics.recordSkipped();
+                continue;
+            }
+            perTable.computeIfAbsent(table, t -> new ArrayList<>())
+                    .add(new PendingRecord<>(json, sourceKey, operationOf(record), sourceTsMsOf(record)));
+        }
+
+        writeExactlyOnce(perTable, streams, alreadyDelivered, batchStartMillis);
+        for (BatchEvent record : events.records()) {
+            record.commit();
+        }
+        evictStreamsAboveLimit();
+        maybeLogMetrics();
+    }
+
+    /**
+     * Writes an envelope batch, JSON or Protobuf, through persistent streams, so that every record lands
+     * in its table exactly once. See {@link #writeExactlyOnce}.
+     * <p>
+     * A delete and the tombstone that follows it share a source position, so the state counts how many records had
+     * each one, and a replay skips as many of them as the server committed.
+     */
+    private <P> void handleEnvelopeExactlyOnce(ZerobusEnvelopeSerializer<P> serializer, CapturingEvents<BatchEvent> events) {
+        final long batchStartMillis = System.currentTimeMillis();
+        final Map<String, List<PendingRecord<P>>> perTable = new LinkedHashMap<>();
+        int alreadyDelivered = 0;
+
+        for (BatchEvent record : events.records()) {
+            if (record.value() == null
+                    && ZerobusChangeConsumerConfig.TOMBSTONE_DROP.equals(config.getTombstoneHandlingMode())) {
+                metrics.recordSkipped();
+                continue;
+            }
+            final String table = resolveTable(record.destination());
+            if (table == null) {
+                metrics.recordSkipped();
+                LOGGER.trace("Skipping Zerobus envelope for non-table destination '{}'", record.destination());
+                continue;
+            }
+            // Opening the stream resumes it and reconciles the state, which tells which replayed records to skip.
+            envelopeStream(serializer, table);
+            final String sourceKey = sourceKey(record);
+            if (skipIfDelivered(table, sourceKey)) {
+                alreadyDelivered++;
+                metrics.recordSkipped();
+                continue;
+            }
+            final ZerobusEnvelope envelope;
+            try {
+                envelope = envelopeMapper.map(record, table);
+            }
+            catch (RuntimeException e) {
+                metrics.recordError();
+                throw new DebeziumException("Failed to map Zerobus envelope for destination '" + record.destination() + "'", e);
+            }
+            final P payload = serializer.serialize(envelope);
+            validatePayloadSize(envelope, serializer.byteSize(payload));
+            perTable.computeIfAbsent(table, t -> new ArrayList<>()).add(new PendingRecord<>(payload, sourceKey,
+                    metricOperation(envelope.operation()), envelope.sourceTimestampMillis() == null ? -1L : envelope.sourceTimestampMillis()));
+        }
+
+        writeExactlyOnce(perTable, envelopeStreams, alreadyDelivered, batchStartMillis);
+        for (BatchEvent record : events.records()) {
+            record.commit();
+        }
+        evictEnvelopeStreamsAboveLimit();
+        maybeLogMetrics();
+    }
+
+    /**
+     * Sends the records of an exactly-once batch, whose streams are already open in {@code openStreams}.
+     * <p>
+     * A record the source replays after a restart, and that the server already committed, was left out by the caller:
+     * its source key is among the ones {@link ZerobusExactlyOnceState#reconcile} returned when the stream was resumed.
+     * The other records are logged with the offset the stream will assign to them, the log is forced to disk, and
+     * only then are they sent. The caller commits the batch after this returns, that is after every stream the batch
+     * touched has been flushed.
+     * <p>
+     * The state keeps only the most recent entries of a table. If it drops entries of records whose source offsets may
+     * not be committed yet, that is, records sent in this batch or within an offset flush interval and a grace period,
+     * a crash could make the sink write those records again, so it is reported.
+     */
+    @SuppressWarnings("unchecked")
+    private <P> void writeExactlyOnce(Map<String, List<PendingRecord<P>>> perTable, Map<String, ? extends ZerobusStreamHandle<?>> openStreams,
+                                      int alreadyDelivered, long batchStartMillis) {
+        if (alreadyDelivered > 0) {
+            LOGGER.info("Skipped {} replayed records that Zerobus already committed", alreadyDelivered);
+        }
+
+        // Log every record with the offset its stream will assign, before any of them is sent.
+        for (Map.Entry<String, List<PendingRecord<P>>> tableRecords : perTable.entrySet()) {
+            final String table = tableRecords.getKey();
+            long offset = nextOffsets.get(table);
+            final List<ZerobusExactlyOnceState.Entry> entries = new ArrayList<>();
+            for (PendingRecord<P> pending : tableRecords.getValue()) {
+                if (pending.sourceKey() != null) {
+                    entries.add(new ZerobusExactlyOnceState.Entry(offset, pending.sourceKey()));
+                }
+                offset++;
+            }
+            final long nowMillis = System.currentTimeMillis();
+            final long uncommittedSinceMillis = Math.min(batchStartMillis, nowMillis - offsetFlushIntervalMs - OFFSET_COMMIT_GRACE_MS);
+            final int dropped = exactlyOnceStates.get(table).append(entries, nowMillis, uncommittedSinceMillis);
+            if (dropped > 0) {
+                reportDroppedUncommitted(table, dropped, nowMillis);
+            }
+        }
+
+        final List<String> ingestedOperations = new ArrayList<>();
+        long lastSourceTsMs = -1L;
+        for (Map.Entry<String, List<PendingRecord<P>>> tableRecords : perTable.entrySet()) {
+            final String table = tableRecords.getKey();
+            final ZerobusStreamHandle<P> stream = (ZerobusStreamHandle<P>) openStreams.get(table);
+            long expected = nextOffsets.get(table);
+            try {
+                for (PendingRecord<P> pending : tableRecords.getValue()) {
+                    final long assigned = stream.ingest(pending.payload());
+                    if (assigned != expected) {
+                        throw new DebeziumException("Zerobus assigned offset " + assigned + " to a record of table '" + table
+                                + "' that the exactly-once state logged at offset " + expected);
+                    }
+                    expected++;
+                    ingestedOperations.add(pending.operation());
+                    if (pending.sourceTsMs() >= 0) {
+                        lastSourceTsMs = pending.sourceTsMs();
+                    }
+                }
+                nextOffsets.put(table, expected);
+            }
+            catch (Exception e) {
+                metrics.recordError();
+                discardStreams(openStreams, perTable.keySet());
+                throw new DebeziumException("Failed to ingest record into Zerobus table '" + table + "'", e);
+            }
+        }
+
+        if (!perTable.isEmpty()) {
+            final long flushStartNanos = System.nanoTime();
+            metrics.ackWaitStarted();
+            try {
+                final List<String> unflushed = new ArrayList<>(perTable.keySet());
+                for (Map.Entry<String, List<PendingRecord<P>>> tableRecords : perTable.entrySet()) {
+                    final String table = tableRecords.getKey();
+                    try {
+                        ackWaits.await(table, tableRecords.getValue().size(), config.getFlushWarnThresholdMs(), () -> openStreams.get(table).flush());
+                        unflushed.remove(table);
+                    }
+                    catch (Exception e) {
+                        metrics.recordError();
+                        discardStreams(openStreams, unflushed);
+                        throw new DebeziumException("Failed to flush Zerobus stream for table '" + table + "'", e);
+                    }
+                }
+            }
+            finally {
+                metrics.ackWaitEnded();
+            }
+            metrics.flushed((System.nanoTime() - flushStartNanos) / 1_000_000L);
+        }
+
+        for (String operation : ingestedOperations) {
+            metrics.recordIngested(operation, -1L);
+        }
+        if (lastSourceTsMs >= 0) {
+            metrics.recordSourceTsMs(lastSourceTsMs);
+        }
+    }
+
+    /**
+     * Returns {@code true}, and counts the record as consumed, if the server already has a record of
+     * {@code table} with {@code sourceKey}, so that the source replayed it and the sink skips it.
+     * <p>
+     * The source replays the records of a table in the order the sink sent them. So the replayed records that the state
+     * did not know, and that come before one it knew, were sent before that one and are already in the table: the state
+     * no longer kept their entries, and they are written again. That is reported, because the table then holds
+     * duplicates.
+     */
+    private boolean skipIfDelivered(String table, String sourceKey) {
+        final Map<String, Integer> delivered = deliveredKeys.get(table);
+        if (sourceKey == null || delivered == null || delivered.isEmpty()) {
+            return false;
+        }
+        final Integer remaining = delivered.get(sourceKey);
+        if (remaining == null) {
+            unknownReplayed.merge(table, 1L, Long::sum);
+            return false;
+        }
+        if (remaining <= 1) {
+            delivered.remove(sourceKey);
+        }
+        else {
+            delivered.put(sourceKey, remaining - 1);
+        }
+        final Long unknown = unknownReplayed.remove(table);
+        if (unknown != null) {
+            writtenAgain.merge(table, unknown, Long::sum);
+            LOGGER.warn("The source replayed {} records of table '{}' that the server already has, but whose entries the exactly-once "
+                    + "state no longer kept, so they are written again and the table holds them twice. The state keeps the last {} "
+                    + "records of each table: increase {}, or lower {} so that the offsets are committed more often",
+                    unknown, table, config.getExactlyOnceRetainedRecords(), PROP_PREFIX + ZerobusChangeConsumerConfig.EXACTLY_ONCE_RETAINED_RECORDS.name(),
+                    OFFSET_FLUSH_INTERVAL_MS_PROP);
+        }
+        return true;
+    }
+
+    /**
+     * Reports, at most once per {@link #DROPPED_UNCOMMITTED_REPORT_INTERVAL_MS} for each table, that the state dropped
+     * entries whose records the source may still replay.
+     */
+    private void reportDroppedUncommitted(String table, int dropped, long nowMillis) {
+        final long total = droppedUncommitted.merge(table, (long) dropped, Long::sum);
+        final Long lastReport = lastDroppedUncommittedReportMillis.get(table);
+        if (lastReport != null && nowMillis - lastReport < DROPPED_UNCOMMITTED_REPORT_INTERVAL_MS) {
+            return;
+        }
+        final long pending = total - reportedDroppedUncommitted.getOrDefault(table, 0L);
+        lastDroppedUncommittedReportMillis.put(table, nowMillis);
+        reportedDroppedUncommitted.put(table, total);
+        LOGGER.warn("Table '{}' receives more records between two offset commits than the exactly-once state keeps ({}): the state "
+                + "dropped the entries of {} records whose source offsets may not be committed yet. If the process stops unexpectedly "
+                + "before they are, the source replays those records and the sink writes them again. Increase {}, or lower {} ({} ms) "
+                + "so that the offsets are committed more often",
+                table, config.getExactlyOnceRetainedRecords(), pending, PROP_PREFIX + ZerobusChangeConsumerConfig.EXACTLY_ONCE_RETAINED_RECORDS.name(),
+                OFFSET_FLUSH_INTERVAL_MS_PROP, offsetFlushIntervalMs);
+    }
+
+    /**
+     * Opens the persistent stream of {@code table}: creates it on the first run, and resumes it on the
+     * next ones. The state is reconciled with the watermark the server returns, which tells which replayed records
+     * the sink must skip and at which offset the stream continues.
+     */
+    private <P> ZerobusPersistentStreamHandle<P> openPersistentStream(String table, ZerobusPersistentStreamHandle.Opener<P> opener) {
+        final ZerobusExactlyOnceState state = exactlyOnceStates.computeIfAbsent(table,
+                t -> ZerobusExactlyOnceState.open(Path.of(config.getExactlyOnceStateDir()), t, config.getExactlyOnceRetainedRecords()));
+        final ZerobusPersistentStreamHandle<P> stream;
+        final Optional<String> savedId = state.streamId();
+        try {
+            if (savedId.isEmpty()) {
+                stream = openOrResumePersistentStream(table, opener, null);
+                // Saved before any record is sent, so the stream can always be resumed.
+                state.saveStreamId(stream.streamId());
+                LOGGER.info("Created the Zerobus persistent stream '{}' for table '{}'", stream.streamId(), table);
+            }
+            else {
+                stream = resumeWhenReleased(table, savedId.get(), opener);
+            }
+        }
+        catch (DebeziumException e) {
+            throw e;
+        }
+        catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new DebeziumException("Interrupted while opening the Zerobus persistent stream for table '" + table + "'", e);
+        }
+        catch (Exception e) {
+            throw new DebeziumException("Could not open the Zerobus persistent stream for table '" + table + "'", e);
+        }
+
+        final Optional<Long> watermark = stream.resumeWatermark();
+        final Map<String, Integer> delivered = state.reconcile(watermark);
+        deliveredKeys.put(table, delivered);
+        unknownReplayed.remove(table);
+        nextOffsets.put(table, watermark.map(w -> w + 1).orElse(0L));
+        LOGGER.info("Zerobus persistent stream '{}' for table '{}': the server committed up to offset {}; {} logged records, from "
+                + "offset {}, are already in the table and are skipped if the source replays them", stream.streamId(), table,
+                watermark.map(String::valueOf).orElse("none"), delivered.values().stream().mapToInt(Integer::intValue).sum(),
+                state.oldestOffset().map(String::valueOf).orElse("none"));
+        metrics.streamOpened();
+        return stream;
+    }
+
+    /**
+     * Resumes a persistent stream, waiting while the server still holds it for an earlier session.
+     * <p>
+     * After a crash, the server keeps the dead session for a while (about 70 s in our tests) and refuses the resume
+     * with "already open on this server". The SDK retries for less than that, so the sink keeps trying until
+     * {@code exactly.once.resume.timeout.ms} elapses.
+     */
+    private <P> ZerobusPersistentStreamHandle<P> resumeWhenReleased(String table, String streamId, ZerobusPersistentStreamHandle.Opener<P> opener)
+            throws InterruptedException {
+        final long deadline = System.nanoTime() + config.getExactlyOnceResumeTimeoutMs() * 1_000_000L;
+        while (true) {
+            try {
+                final ZerobusPersistentStreamHandle<P> stream = openOrResumePersistentStream(table, opener, streamId);
+                LOGGER.info("Resumed the Zerobus persistent stream '{}' for table '{}'", streamId, table);
+                return stream;
+            }
+            catch (Exception e) {
+                if (!isHeldByEarlierSession(e) || System.nanoTime() > deadline) {
+                    throw new DebeziumException("Could not resume the Zerobus persistent stream '" + streamId + "' for table '" + table + "'", e);
+                }
+                LOGGER.warn("The Zerobus persistent stream '{}' for table '{}' is still held by an earlier session; retrying",
+                        streamId, table);
+                Thread.sleep(resumeRetryIntervalMs);
+            }
+        }
+    }
+
+    /** Whether a resume failed because the server still holds the stream for an earlier session (14006). */
+    static boolean isHeldByEarlierSession(Throwable error) {
+        for (Throwable t = error; t != null; t = t.getCause() == t ? null : t.getCause()) {
+            final String message = t.getMessage();
+            if (message != null && (message.contains("already open on this server") || message.contains("Error Code: 14006"))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * Creates ({@code streamId == null}) or resumes a persistent stream of {@code table} through the SDK. Tests
+     * override it to stand in for the server.
+     */
+    <P> ZerobusPersistentStreamHandle<P> openOrResumePersistentStream(String table, ZerobusPersistentStreamHandle.Opener<P> opener,
+                                                                      String streamId) {
+        return opener.open(persistentBuilder(table), streamId);
+    }
+
+    private PersistentStreamBuilder persistentBuilder(String table) {
+        final PersistentStreamBuilder builder = sdk.persistentStreamBuilder()
+                .table(table)
+                .oauth(config.getClientId(), config.getClientSecret())
+                .maxInflightRecords(config.getMaxInflightRecords());
+        if (config.getRecovery() != null) {
+            builder.recovery(config.getRecovery());
+        }
+        if (config.getRecoveryRetries() != null) {
+            builder.recoveryRetries(config.getRecoveryRetries());
+        }
+        if (config.getRecoveryBackoffMs() != null) {
+            builder.recoveryBackoffMs(config.getRecoveryBackoffMs());
+        }
+        if (config.getRecoveryTimeoutMs() != null) {
+            builder.recoveryTimeoutMs(config.getRecoveryTimeoutMs());
+        }
+        if (config.getFlushTimeoutMs() != null) {
+            builder.flushTimeoutMs(config.getFlushTimeoutMs());
+        }
+        return builder;
+    }
+
+    /**
+     * Forgets what the sink knew about the open stream of {@code table}. The state log stays: the next open
+     * resumes the stream and reconciles the log again.
+     */
+    private void forgetExactlyOnceStream(String table) {
+        deliveredKeys.remove(table);
+        unknownReplayed.remove(table);
+        nextOffsets.remove(table);
+    }
+
+    /**
+     * The identity of a record's position in the source: a hash of its source partition and offset, or {@code null}
+     * for a record that a snapshot read. The records of an initial snapshot share their offset, and an incremental
+     * snapshot sends a whole chunk with the offset at which its window closed; after a restart, either can read its
+     * records again in a different order or with different rows, so they cannot be matched by position.
+     * <p>
+     * The key must be the same when the source reads the record again after a restart, so it leaves out the offset
+     * keys that describe where the connector would resume rather than the record itself: the Oracle LogMiner offset
+     * carries in {@code scn} (and {@code scn_idx}) the SCN to resume mining from, which depends on the mining session
+     * when the record was sent, while {@code commit_scn}, {@code txId} and {@code txSeq} identify the record.
+     */
+    static String sourceKey(BatchEvent record) {
+        final org.apache.kafka.connect.source.SourceRecord source = record.record();
+        if (source == null || source.sourceOffset() == null || isSnapshotOffset(source.sourceOffset())) {
+            return null;
+        }
+        final Map<String, Object> offset = new TreeMap<>(source.sourceOffset());
+        if (offset.containsKey("commit_scn") && offset.containsKey("txId")) {
+            offset.remove("scn");
+            offset.remove("scn_idx");
+        }
+        final StringBuilder canonical = new StringBuilder();
+        canonical.append("partition=").append(source.sourcePartition() == null ? "{}" : new TreeMap<>(source.sourcePartition()));
+        canonical.append(";offset=").append(offset);
+        try {
+            final byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.toString().getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        }
+        catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 is not available", e);
+        }
+    }
+
+    /**
+     * Whether an offset belongs to a snapshot: an initial snapshot marks it with a {@code snapshot} key (MongoDB:
+     * {@code initsync}) whose value is not {@code false}, and an incremental snapshot, while it runs, adds its
+     * {@code incremental_snapshot_*} keys. The latter keys are also on the streaming records of that period, which are
+     * therefore delivered at least once.
+     */
+    private static boolean isSnapshotOffset(Map<String, ?> offset) {
+        if (isSet(offset.get("snapshot")) || isSet(offset.get("initsync"))) {
+            return true;
+        }
+        for (String key : offset.keySet()) {
+            if (key.startsWith("incremental_snapshot")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isSet(Object marker) {
+        return marker != null && !Boolean.FALSE.equals(marker) && !"false".equalsIgnoreCase(marker.toString());
     }
 
     private void handleEnvelope(CapturingEvents<BatchEvent> events) {
@@ -576,11 +1067,15 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
                 // committed, and the stream is dropped from the map either way.
                 LOGGER.warn("Could not cleanly close Zerobus stream for table '{}' during eviction", eldest.getKey(), e);
             }
+            forgetExactlyOnceStream(eldest.getKey());
             iterator.remove();
         }
     }
 
     private ZerobusStreamHandle<String> createStream(String table) {
+        if (config.isExactlyOnce()) {
+            return openPersistentStream(table, ZerobusPersistentStreamHandle::openJson);
+        }
         try {
             LOGGER.info("Opening Zerobus JSON stream for table '{}'", table);
             StreamConfigurationOptions options = recoveryOptions(StreamConfigurationOptions.builder()
@@ -603,6 +1098,9 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     @SuppressWarnings("unchecked")
     private <P> ZerobusStreamHandle<P> envelopeStream(ZerobusEnvelopeSerializer<P> serializer, String table) {
         return (ZerobusStreamHandle<P>) envelopeStreams.computeIfAbsent(table, t -> {
+            if (config.isExactlyOnce()) {
+                return openPersistentStream(t, serializer::openPersistentStream);
+            }
             try {
                 LOGGER.info("Opening Zerobus {} stream for table '{}'", config.getRecordFormat().getValue(), t);
                 StreamConfigurationOptions options = recoveryOptions(StreamConfigurationOptions.builder()
@@ -675,7 +1173,11 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
                 ZerobusChangeConsumerConfig.RECOVERY_TIMEOUT_MS,
                 ZerobusChangeConsumerConfig.FLUSH_TIMEOUT_MS,
                 ZerobusChangeConsumerConfig.FLUSH_WARN_THRESHOLD_MS,
-                ZerobusChangeConsumerConfig.METRICS_LOG_INTERVAL);
+                ZerobusChangeConsumerConfig.METRICS_LOG_INTERVAL,
+                ZerobusChangeConsumerConfig.DELIVERY_GUARANTEE,
+                ZerobusChangeConsumerConfig.EXACTLY_ONCE_STATE_DIR,
+                ZerobusChangeConsumerConfig.EXACTLY_ONCE_RETAINED_RECORDS,
+                ZerobusChangeConsumerConfig.EXACTLY_ONCE_RESUME_TIMEOUT_MS);
     }
 
     @Override
