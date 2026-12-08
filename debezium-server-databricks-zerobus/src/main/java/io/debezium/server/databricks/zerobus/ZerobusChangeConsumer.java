@@ -720,9 +720,11 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      * records again in a different order or with different rows, so they cannot be matched by position.
      * <p>
      * The key must be the same when the source reads the record again after a restart, so it leaves out the offset
-     * keys that describe where the connector would resume rather than the record itself: the Oracle LogMiner offset
-     * carries in {@code scn} (and {@code scn_idx}) the SCN to resume mining from, which depends on the mining session
-     * when the record was sent, while {@code commit_scn}, {@code txId} and {@code txSeq} identify the record.
+     * key that describes where the connector would resume rather than the record itself: the Oracle LogMiner offset
+     * carries in {@code scn} the SCN to resume mining from, which depends on the mining session when the record was
+     * sent, while {@code commit_scn}, {@code txId} and {@code txSeq} identify the record. Only the LogMiner offset has
+     * {@code txSeq}: the OpenLogReplicator offset carries in {@code scn} the SCN of the record's transaction and tells
+     * the records of a transaction apart by {@code scn_idx}, so it keeps both.
      */
     static String sourceKey(BatchEvent record) {
         final org.apache.kafka.connect.source.SourceRecord source = record.record();
@@ -730,9 +732,8 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
             return null;
         }
         final Map<String, Object> offset = new TreeMap<>(source.sourceOffset());
-        if (offset.containsKey("commit_scn") && offset.containsKey("txId")) {
+        if (offset.containsKey("commit_scn") && offset.containsKey("txId") && offset.get("txSeq") != null) {
             offset.remove("scn");
-            offset.remove("scn_idx");
         }
         final StringBuilder canonical = new StringBuilder();
         canonical.append("partition=").append(source.sourcePartition() == null ? "{}" : new TreeMap<>(source.sourcePartition()));
