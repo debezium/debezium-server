@@ -7,8 +7,7 @@
 #   - Workspace in a region where Zerobus Ingest is available.
 #   - A service principal with, on the target table's catalog/schema/table:
 #       USE CATALOG, USE SCHEMA, SELECT, MODIFY   (NOT ALL_PRIVILEGES)
-#   - A UC managed Delta table or streaming table in a supported region,
-#     WITHOUT Change Data Feed and WITHOUT column mapping.
+#   - A UC managed Delta table or streaming table in a supported region.
 
 # ---- Source: PostgreSQL CDC -------------------------------------------------
 debezium.source.connector.class=io.debezium.connector.postgresql.PostgresConnector
