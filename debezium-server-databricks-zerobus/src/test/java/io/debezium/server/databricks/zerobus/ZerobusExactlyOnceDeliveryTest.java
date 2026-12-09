@@ -17,7 +17,13 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.LongStream;
 
 import org.apache.kafka.connect.data.Schema;
 import org.apache.kafka.connect.data.SchemaBuilder;
@@ -292,6 +298,33 @@ class ZerobusExactlyOnceDeliveryTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
+    void twoTasksWriteOneTableExactlyOnce() throws Exception {
+        final Map<String, ?> a = Map.of("server", "a");
+        final Map<String, ?> b = Map.of("server", "b");
+        table().slowIngestion = true;
+        final TestConsumer first = consumer("typed", "json");
+        runTasks(first, batches(a, 0, 100), batches(b, 1000, 1050));
+        // One commit stored the offsets of both tasks, and the tasks went on.
+        first.offsetsCommitted(committed(Map.of(a, offset(99), b, offset(1049))));
+        runTasks(first, batches(a, 100, 200), batches(b, 1050, 1200));
+        first.close();
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(stateDir, TABLE, 100_000)) {
+            // Records 100 to 199 of a and 1050 to 1199 of b may be replayed.
+            assertThat(state.size()).isEqualTo(250);
+        }
+
+        // Each task resumes after its own stored offset.
+        final TestConsumer second = consumer("typed", "json");
+        runTasks(second, batches(a, 100, 250), batches(b, 1050, 1250));
+
+        final List<Long> expected = new ArrayList<>();
+        LongStream.range(0, 250).forEach(expected::add);
+        LongStream.range(1000, 1250).forEach(expected::add);
+        assertThat(table().committedIds()).hasSize(expected.size()).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
     void requiresTheEventPositionsOfTheSource() {
         assertThatThrownBy(() -> ZerobusChangeConsumer.requireEventPositions(config(Map.of())))
                 .isInstanceOf(DebeziumException.class)
@@ -330,6 +363,7 @@ class ZerobusExactlyOnceDeliveryTest {
         // When set, the next flush commits only this many of the records sent since the last flush, and fails.
         Integer commitOnFlush;
         boolean failIngestion;
+        volatile boolean slowIngestion;
         long offsetSkew;
         final AtomicInteger heldResumes = new AtomicInteger();
         RuntimeException resumeError;
@@ -388,11 +422,22 @@ class ZerobusExactlyOnceDeliveryTest {
 
         @Override
         public long ingest(P payload) throws ZerobusException {
-            if (table.failIngestion) {
-                throw new ZerobusException("ingestion failed");
+            if (table.slowIngestion) {
+                // Lets another task's thread run, so that two tasks that write to the table interleave if the sink lets them.
+                try {
+                    Thread.sleep(1);
+                }
+                catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
             }
-            table.pending.add(payload);
-            return table.committed.size() + table.pending.size() - 1 + table.offsetSkew;
+            synchronized (table) {
+                if (table.failIngestion) {
+                    throw new ZerobusException("ingestion failed");
+                }
+                table.pending.add(payload);
+                return table.committed.size() + table.pending.size() - 1 + table.offsetSkew;
+            }
         }
 
         @Override
@@ -402,6 +447,12 @@ class ZerobusExactlyOnceDeliveryTest {
 
         @Override
         public void flush() throws ZerobusException {
+            synchronized (table) {
+                flushPending();
+            }
+        }
+
+        private void flushPending() throws ZerobusException {
             if (table.commitOnFlush != null) {
                 table.committed.addAll(table.pending.subList(0, Math.min(table.commitOnFlush, table.pending.size())));
                 table.pending.clear();
@@ -498,6 +549,47 @@ class ZerobusExactlyOnceDeliveryTest {
 
     private static Map<String, ?> transactionOffset(long index) {
         return Map.of("scn", "2995535", "scn_idx", index);
+    }
+
+    /** The batches of one task, of ten records each, with the ids {@code from} to {@code to - 1} of {@code partition}. */
+    private static List<CapturingEvents<BatchEvent>> batches(Map<String, ?> partition, long from, long to) {
+        final List<CapturingEvents<BatchEvent>> batches = new ArrayList<>();
+        for (long start = from; start < to; start += 10) {
+            final List<BatchEvent> records = new ArrayList<>();
+            for (long id = start; id < Math.min(start + 10, to); id++) {
+                final SourceRecord record = new SourceRecord(partition, offset(id), "inventory.customers", null, null, null, null,
+                        "{\"id\":" + id + "}");
+                records.add(event(record, null, "{\"id\":" + id + "}", "1|server=" + partition.get("server") + "|test1:lsn=" + id));
+            }
+            batches.add(events(records.toArray(new BatchEvent[0])));
+        }
+        return batches;
+    }
+
+    /** Runs the batches of each task on a thread of its own, as the engine does with more than one task. */
+    @SafeVarargs
+    private static void runTasks(TestConsumer consumer, List<CapturingEvents<BatchEvent>>... tasks) throws Exception {
+        final ExecutorService executor = Executors.newFixedThreadPool(tasks.length);
+        try {
+            final CountDownLatch start = new CountDownLatch(1);
+            final List<Future<?>> running = new ArrayList<>();
+            for (List<CapturingEvents<BatchEvent>> batches : tasks) {
+                running.add(executor.submit(() -> {
+                    start.await();
+                    for (CapturingEvents<BatchEvent> batch : batches) {
+                        consumer.handle(batch);
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (Future<?> task : running) {
+                task.get(30, TimeUnit.SECONDS);
+            }
+        }
+        finally {
+            executor.shutdownNow();
+        }
     }
 
     private static Map<String, ?> offset(long id) {
