@@ -325,6 +325,33 @@ class ZerobusExactlyOnceDeliveryTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
+    void doesNotReportTheNewRecordsOfOneTaskAsWrittenAgainWhenAnotherTaskReplays() throws Exception {
+        final Map<String, ?> a = Map.of("server", "a");
+        final Map<String, ?> b = Map.of("server", "b");
+        final TestConsumer first = consumer("typed", "json");
+        for (CapturingEvents<BatchEvent> batch : batches(a, 0, 100)) {
+            first.handle(batch);
+        }
+        for (CapturingEvents<BatchEvent> batch : batches(b, 1000, 1100)) {
+            first.handle(batch);
+        }
+        first.close();
+
+        // No offset was stored: task a replays its records, then sends new ones, before task b replays its own.
+        final TestConsumer second = consumer("typed", "json");
+        for (CapturingEvents<BatchEvent> batch : batches(a, 0, 150)) {
+            second.handle(batch);
+        }
+        for (CapturingEvents<BatchEvent> batch : batches(b, 1000, 1100)) {
+            second.handle(batch);
+        }
+
+        assertThat(table().committedIds()).hasSize(250).doesNotHaveDuplicates();
+        assertThat(second.writtenAgain).isEmpty();
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
     void requiresTheEventPositionsOfTheSource() {
         assertThatThrownBy(() -> ZerobusChangeConsumer.requireEventPositions(config(Map.of())))
                 .isInstanceOf(DebeziumException.class)
