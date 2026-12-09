@@ -297,14 +297,14 @@ public class ZerobusChangeConsumerConfig {
             .withDescription("'at-least-once' (default) or 'exactly-once'. With 'exactly-once' the sink writes through "
                     + "Zerobus persistent streams and skips the replayed records that already landed in the table. "
                     + "Supported by both payload modes, and by both record formats of the envelope mode. Requires '"
-                    + "exactly.once.state.dir'.");
+                    + "exactly.once.state.dir', and 'debezium.source.event.position.enabled=true'.");
 
     public static final Field EXACTLY_ONCE_STATE_DIR = Field.create("exactly.once.state.dir")
             .withDisplayName("Exactly-once state directory")
             .withType(ConfigDef.Type.STRING)
             .withImportance(ConfigDef.Importance.MEDIUM)
             .withDescription("Directory where the sink keeps, for each table, the id of its persistent stream and, for "
-                    + "each record it sent, its Zerobus offset and a hash of its source position. Required with "
+                    + "each record it sent, its Zerobus offset and a hash of its event position. Required with "
                     + "'delivery.guarantee=exactly-once'. Keep it next to the Debezium offsets, on storage that survives "
                     + "a restart, and do not share it between Debezium Server instances.");
 
@@ -313,8 +313,9 @@ public class ZerobusChangeConsumerConfig {
             .withType(ConfigDef.Type.INT)
             .withDefault(100_000)
             .withImportance(ConfigDef.Importance.LOW)
-            .withDescription("Number of the most recent records per table whose Zerobus offset is kept. It must cover the "
-                    + "records the source can replay after a restart, that is, the records sent since the last offset commit.");
+            .withDescription("Maximum number of records per table whose Zerobus offset is kept. The sink keeps the records whose "
+                    + "source offsets are not committed yet, which the source can replay after a restart, and drops them once the "
+                    + "offsets are committed, so this must cover the records a table receives between two offset commits.");
 
     public static final Field EXACTLY_ONCE_RESUME_TIMEOUT_MS = Field.create("exactly.once.resume.timeout.ms")
             .withDisplayName("Exactly-once resume timeout")

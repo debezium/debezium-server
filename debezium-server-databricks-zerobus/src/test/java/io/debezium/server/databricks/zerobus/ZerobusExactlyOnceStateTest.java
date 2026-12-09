@@ -6,25 +6,21 @@
 package io.debezium.server.databricks.zerobus;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.when;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
-import java.security.MessageDigest;
-import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 
-import org.apache.kafka.connect.source.SourceRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import io.debezium.DebeziumException;
 import io.debezium.doc.FixFor;
-import io.debezium.runtime.BatchEvent;
 
 /**
  * Tests the exactly-once state log and the helpers the exactly-once path relies on.
@@ -32,6 +28,8 @@ import io.debezium.runtime.BatchEvent;
 class ZerobusExactlyOnceStateTest {
 
     private static final String TABLE = "main.cdc.customers";
+    private static final String P = ZerobusHandledRecords.partitionId(Map.of("server", "a"));
+    private static final String Q = ZerobusHandledRecords.partitionId(Map.of("server", "b"));
 
     @TempDir
     Path dir;
@@ -45,6 +43,7 @@ class ZerobusExactlyOnceStateTest {
         }
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             assertThat(state.streamId()).contains("stream-1");
+            assertThat(state.writtenByEarlierVersion()).isFalse();
         }
     }
 
@@ -53,13 +52,13 @@ class ZerobusExactlyOnceStateTest {
     void reportsTheRecordsAtOrBelowTheWatermarkAsDeliveredAndDropsTheOthers() {
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             state.saveStreamId("stream-1");
-            state.append(entries(0, "a", "b", "c", "d"), 0, Long.MAX_VALUE);
+            state.append(entries(0, P, 0, "a", "b", "c", "d"));
         }
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             // The server committed offsets 0..1: a and b landed, c and d did not.
             assertThat(state.reconcile(Optional.of(1L))).containsOnly(Map.entry(k("a"), 1), Map.entry(k("b"), 1));
             // c and d are sent again with new offsets, so their old entries must not come back.
-            state.append(entries(2, "c2", "d2"), 0, Long.MAX_VALUE);
+            state.append(entries(2, P, 0, "c2", "d2"));
         }
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             assertThat(state.reconcile(Optional.of(3L)))
@@ -72,17 +71,17 @@ class ZerobusExactlyOnceStateTest {
     void reportsNothingDeliveredWhenTheServerCommittedNothing() {
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             state.saveStreamId("stream-1");
-            state.append(entries(0, "a", "b"), 0, Long.MAX_VALUE);
+            state.append(entries(0, P, 0, "a", "b"));
             assertThat(state.reconcile(Optional.empty())).isEmpty();
         }
     }
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void countsRecordsThatShareASourceKey() {
+    void countsEntriesThatShareAKey() {
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             state.saveStreamId("stream-1");
-            state.append(entries(0, "same", "same", "other"), 0, Long.MAX_VALUE);
+            state.append(entries(0, P, 0, "same", "same", "other"));
             assertThat(state.reconcile(Optional.of(2L))).containsOnly(Map.entry(k("same"), 2), Map.entry(k("other"), 1));
         }
     }
@@ -92,9 +91,9 @@ class ZerobusExactlyOnceStateTest {
     void ignoresALastLineTornByACrash() throws Exception {
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             state.saveStreamId("stream-1");
-            state.append(entries(0, "a"), 0, Long.MAX_VALUE);
+            state.append(entries(0, P, 0, "a"));
         }
-        Files.writeString(dir.resolve(TABLE + ".log"), "R 1", StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+        Files.writeString(dir.resolve(TABLE + ".log"), "R 1 " + k("b"), StandardCharsets.UTF_8, StandardOpenOption.APPEND);
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             assertThat(state.reconcile(Optional.of(5L))).containsOnly(Map.entry(k("a"), 1));
         }
@@ -105,11 +104,12 @@ class ZerobusExactlyOnceStateTest {
     void startsDespiteALineThatIsNotACompleteEntry() throws Exception {
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             state.saveStreamId("stream-1");
-            state.append(entries(0, "a"), 0, Long.MAX_VALUE);
+            state.append(entries(0, P, 0, "a"));
         }
         // The log is rewritten whenever a stream is opened, so a torn line is never continued; but if a line is not a
         // complete entry, the start must not fail on it.
-        Files.writeString(dir.resolve(TABLE + ".log"), "R 1" + "R 2 " + k("c") + "\n", StandardCharsets.UTF_8, StandardOpenOption.APPEND);
+        Files.writeString(dir.resolve(TABLE + ".log"), "R 1" + "R 2 " + k("c") + " " + P + "\n", StandardCharsets.UTF_8,
+                StandardOpenOption.APPEND);
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             assertThat(state.reconcile(Optional.of(5L))).containsOnly(Map.entry(k("a"), 1));
         }
@@ -125,85 +125,93 @@ class ZerobusExactlyOnceStateTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void keepsOnlyTheMostRecentRecordsWhenTheLogGrows() throws Exception {
+    void keepsAtMostTheRetainedRecordsAndCountsTheEntriesItDrops() throws Exception {
         try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 3)) {
             state.saveStreamId("stream-1");
-            state.append(entries(0, "a", "b", "c", "d", "e"), 0, Long.MAX_VALUE);
-        }
-        assertThat(Files.readAllLines(dir.resolve(TABLE + ".log"))).containsExactly("S stream-1", "R 2 " + k("c"), "R 3 " + k("d"), "R 4 " + k("e"));
-        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 3)) {
-            assertThat(state.streamId()).contains("stream-1");
+            // No commit covered a and b, so the source may still replay their records.
+            assertThat(state.append(entries(0, P, 0, "a", "b", "c", "d", "e"))).isEqualTo(2);
+            assertThat(state.oldestOffset()).contains(2L);
             assertThat(state.reconcile(Optional.of(4L))).containsOnlyKeys(k("c"), k("d"), k("e"));
         }
+        assertThat(Files.readAllLines(dir.resolve(TABLE + ".log"))).containsExactly("V 2", "S stream-1",
+                "R 2 " + k("c") + " " + P, "R 3 " + k("d") + " " + P, "R 4 " + k("e") + " " + P);
     }
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void countsTheDroppedEntriesWhoseOffsetsMayNotBeCommitted() throws Exception {
-        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 3)) {
+    void dropsTheEntriesThatACommitCoveredAlsoForTheNextRun() {
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
             state.saveStreamId("stream-1");
-            assertThat(state.append(entries(0, "a", "b", "c"), 100, 50)).isZero();
-            // a and b were appended before the time since which offsets may not be committed.
-            assertThat(state.append(entries(3, "d", "e"), 200, 150)).isZero();
-            // c is old enough, d is not.
-            assertThat(state.append(entries(5, "f", "g"), 300, 150)).isEqualTo(1);
-            assertThat(state.oldestOffset()).contains(4L);
+            state.append(entries(0, P, 10, "a", "b", "c", "d"));
+            // The commit covered the records of P up to the one with sequence number 11, that is a and b.
+            state.committed(P, 11);
+            assertThat(state.size()).isEqualTo(2);
+            assertThat(state.oldestOffset()).contains(2L);
         }
-        // The entries read from the log were appended by an earlier run, so dropping them is not counted.
-        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 3)) {
-            assertThat(state.append(entries(7, "h", "i", "j"), 400, Long.MIN_VALUE + 1)).isZero();
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            assertThat(state.reconcile(Optional.of(3L))).containsOnlyKeys(k("c"), k("d"));
         }
     }
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void sourceKeyIdentifiesAStreamingPositionAndSkipsSnapshotRecords() {
-        final BatchEvent streaming = event(Map.of("lsn", 100L, "txId", 7L));
-        assertThat(ZerobusChangeConsumer.sourceKey(streaming)).hasSize(64)
-                .isEqualTo(ZerobusChangeConsumer.sourceKey(event(Map.of("txId", 7L, "lsn", 100L))))
-                .isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(Map.of("lsn", 101L, "txId", 7L))));
-
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("lsn", 100L, "snapshot", "INITIAL")))).isNull();
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("file", "binlog.1", "snapshot", true)))).isNull();
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("file", "binlog.1", "snapshot", false)))).isNotNull();
-        // Oracle LogMiner: the resume SCN in "scn" changes when a record is read again; commit_scn, txId and txSeq do not.
-        final Map<String, Object> oracle = Map.of("commit_scn", "2995535:1:07001300bc010000", "scn", "2995535", "snapshot_scn", "2994249",
-                "txId", "04001500b1010000", "txSeq", 1);
-        final Map<String, Object> oracleResumedElsewhere = new java.util.HashMap<>(oracle);
-        oracleResumedElsewhere.put("scn", "2995460");
-        final Map<String, Object> oracleNextInTransaction = new java.util.HashMap<>(oracle);
-        oracleNextInTransaction.put("txSeq", 2);
-        assertThat(ZerobusChangeConsumer.sourceKey(event(oracle))).isEqualTo(ZerobusChangeConsumer.sourceKey(event(oracleResumedElsewhere)))
-                .isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(oracleNextInTransaction)));
-        // Without the Oracle keys, "scn" is part of the identity like any other key.
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("scn", "1")))).isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(Map.of("scn", "2"))));
-
-        // MongoDB marks the offsets of its initial snapshot with "initsync".
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("sec", 1700000000, "ord", 1, "initsync", true)))).isNull();
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("sec", 1700000000, "ord", 1)))).isNotNull();
-        // An incremental snapshot sends a whole chunk with one offset, so its records are not matched by position.
-        assertThat(ZerobusChangeConsumer.sourceKey(event(Map.of("lsn", 100L, "incremental_snapshot_correlation_id", "c1",
-                "incremental_snapshot_collections", "[]")))).isNull();
+    void aCommitDropsOnlyTheEntriesOfItsPartition() {
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            state.saveStreamId("stream-1");
+            state.append(List.of(entry(0, "p0", P, 0), entry(1, "q0", Q, 0), entry(2, "p1", P, 1), entry(3, "q1", Q, 1)));
+            state.committed(P, 1);
+            assertThat(state.size()).isEqualTo(2);
+            // Sequence numbers count per partition: Q's first record is covered on its own.
+            state.committed(Q, 0);
+        }
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            assertThat(state.reconcile(Optional.of(3L))).containsOnlyKeys(k("q1"));
+        }
     }
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void sourceKeyTellsApartTheRecordsOfAnOpenLogReplicatorTransaction() {
-        // OpenLogReplicator: every record of a transaction has the transaction's SCN in "scn", an empty commit_scn and no
-        // txSeq; only scn_idx tells them apart.
-        final Map<String, Object> first = new java.util.HashMap<>();
-        first.put("commit_scn", null);
-        first.put("scn", "2995535");
-        first.put("scn_idx", 1L);
-        first.put("txId", "04001500b1010000");
-        final Map<String, Object> second = new java.util.HashMap<>(first);
-        second.put("scn_idx", 2L);
-        final Map<String, Object> nextTransaction = new java.util.HashMap<>(first);
-        nextTransaction.put("scn", "2995600");
-        assertThat(ZerobusChangeConsumer.sourceKey(event(first)))
-                .isEqualTo(ZerobusChangeConsumer.sourceKey(event(new java.util.HashMap<>(first))))
-                .isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(second)))
-                .isNotEqualTo(ZerobusChangeConsumer.sourceKey(event(nextTransaction)));
+    void anEntryOfAnEarlierRunIsCoveredByTheCommitOfItsReplayedRecord() {
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            state.saveStreamId("stream-1");
+            state.append(entries(0, P, 0, "a", "b", "c"));
+        }
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            assertThat(state.reconcile(Optional.of(2L))).containsOnlyKeys(k("a"), k("b"), k("c"));
+            // The source resumed after a, and replayed b as the record with sequence number 0 of this run.
+            state.replayed(k("b"), 0);
+            // A commit that covers nothing replayed in this run does not touch the entries of the earlier run.
+            state.committed(P, -1);
+            assertThat(state.size()).isEqualTo(3);
+            // b is covered; a was logged before it and was not replayed, so the source will not replay it any more.
+            state.committed(P, 0);
+            assertThat(state.size()).isEqualTo(1);
+        }
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            assertThat(state.reconcile(Optional.of(2L))).containsOnlyKeys(k("c"));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void keepsOnlyTheStreamIdOfALogWrittenByAnEarlierVersion() throws Exception {
+        // The earlier version wrote no version line, and keyed the records by their source offset.
+        Files.writeString(dir.resolve(TABLE + ".log"), "S stream-1\nR 0 " + k("a") + "\n", StandardCharsets.UTF_8);
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(dir, TABLE, 100)) {
+            assertThat(state.writtenByEarlierVersion()).isTrue();
+            assertThat(state.streamId()).contains("stream-1");
+            assertThat(state.reconcile(Optional.of(0L))).isEmpty();
+        }
+        assertThat(Files.readAllLines(dir.resolve(TABLE + ".log"))).containsExactly("V 2", "S stream-1");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void refusesALogWrittenByALaterVersion() throws Exception {
+        Files.writeString(dir.resolve(TABLE + ".log"), "V 3\nS stream-1\n", StandardCharsets.UTF_8);
+        assertThatThrownBy(() -> ZerobusExactlyOnceState.open(dir, TABLE, 100))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("later version");
     }
 
     @Test
@@ -215,27 +223,20 @@ class ZerobusExactlyOnceStateTest {
         assertThat(ZerobusChangeConsumer.isHeldByEarlierSession(new RuntimeException("Stream is closed"))).isFalse();
     }
 
-    private static List<ZerobusExactlyOnceState.Entry> entries(long firstOffset, String... keys) {
+    private static List<ZerobusExactlyOnceState.Entry> entries(long firstOffset, String partition, long firstSequence, String... keys) {
         final ZerobusExactlyOnceState.Entry[] entries = new ZerobusExactlyOnceState.Entry[keys.length];
         for (int i = 0; i < keys.length; i++) {
-            entries[i] = new ZerobusExactlyOnceState.Entry(firstOffset + i, k(keys[i]));
+            entries[i] = entry(firstOffset + i, keys[i], partition, firstSequence + i);
         }
         return List.of(entries);
     }
 
-    /** A source key, as {@link ZerobusChangeConsumer#sourceKey} computes them: 64 hex characters. */
-    private static String k(String name) {
-        try {
-            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(name.getBytes(StandardCharsets.UTF_8)));
-        }
-        catch (java.security.NoSuchAlgorithmException e) {
-            throw new IllegalStateException(e);
-        }
+    private static ZerobusExactlyOnceState.Entry entry(long offset, String key, String partition, long sequence) {
+        return new ZerobusExactlyOnceState.Entry(offset, k(key), partition, sequence);
     }
 
-    private static BatchEvent event(Map<String, ?> offset) {
-        final BatchEvent event = mock(BatchEvent.class);
-        when(event.record()).thenReturn(new SourceRecord(Map.of("server", "inventory"), offset, "topic", null, null));
-        return event;
+    /** A key, as the sink computes them from event positions: 64 hex characters. */
+    private static String k(String name) {
+        return ZerobusHandledRecords.sha256Hex(name);
     }
 }
