@@ -8,14 +8,16 @@ package io.debezium.server.databricks.zerobus;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collection;
-import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.TreeSet;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
@@ -102,21 +104,24 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     // has (with how many records had each key), and the offset the stream assigns to the next record.
     // The engine reports offset commits from the threads of its tasks, which iterate the states.
     private final Map<String, ZerobusExactlyOnceState> exactlyOnceStates = new ConcurrentHashMap<>();
-    private final Map<String, Map<String, Integer>> deliveredKeys = new HashMap<>();
-    private final Map<String, Long> nextOffsets = new HashMap<>();
+    private final Map<String, Map<String, Integer>> deliveredKeys = new ConcurrentHashMap<>();
+    private final Map<String, Long> nextOffsets = new ConcurrentHashMap<>();
+    // With more than one task, handle() runs on the thread of each task: the records of a table are written while its
+    // lock is held, and the maps above and below are only read or changed for a table whose lock is held.
+    private final Map<String, ReentrantLock> tableLocks = new ConcurrentHashMap<>();
     // How long to wait between two attempts to resume a stream the server still holds for an earlier session.
     long resumeRetryIntervalMs = 5_000L;
     // How often the engine commits the source offsets: the source replays at most the records sent since then.
     long offsetFlushIntervalMs = DEFAULT_OFFSET_FLUSH_INTERVAL_MS;
     // Per table, since the stream was resumed: the replayed records the state did not know, since the last one it knew;
     // and how many replayed records were written again because the state no longer kept their entries.
-    private final Map<String, Long> unknownReplayed = new HashMap<>();
-    final Map<String, Long> writtenAgain = new HashMap<>();
+    private final Map<String, Long> unknownReplayed = new ConcurrentHashMap<>();
+    final Map<String, Long> writtenAgain = new ConcurrentHashMap<>();
     // Per table: how many entries were dropped while their records' offsets were not committed, how many of them were
     // reported, and when.
-    final Map<String, Long> droppedUncommitted = new HashMap<>();
-    private final Map<String, Long> reportedDroppedUncommitted = new HashMap<>();
-    private final Map<String, Long> lastDroppedUncommittedReportMillis = new HashMap<>();
+    final Map<String, Long> droppedUncommitted = new ConcurrentHashMap<>();
+    private final Map<String, Long> reportedDroppedUncommitted = new ConcurrentHashMap<>();
+    private final Map<String, Long> lastDroppedUncommittedReportMillis = new ConcurrentHashMap<>();
     // The records handled, by source partition, to tell which ones an offset commit covered.
     final ZerobusHandledRecords handledRecords = new ZerobusHandledRecords();
     // The records without an event position that were not read by a snapshot, since the last warning about them.
@@ -230,7 +235,11 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      */
     private void discardStreams(Map<String, ? extends ZerobusStreamHandle<?>> openStreams, Collection<String> tables) {
         for (String table : tables) {
-            if (openStreams.remove(table) != null) {
+            final ZerobusStreamHandle<?> dropped;
+            synchronized (openStreams) {
+                dropped = openStreams.remove(table);
+            }
+            if (dropped != null) {
                 forgetExactlyOnceStream(table);
                 metrics.streamClosed();
                 LOGGER.info("Dropped the Zerobus stream for table '{}' without closing it, because it holds records of a failed batch, "
@@ -380,6 +389,21 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      * once. See {@link #writeExactlyOnce}.
      */
     private void handleTypedExactlyOnce(CapturingEvents<BatchEvent> events) {
+        final List<ReentrantLock> locks = lockTables(events);
+        try {
+            writeTypedExactlyOnce(events);
+        }
+        finally {
+            locks.forEach(ReentrantLock::unlock);
+        }
+        for (BatchEvent record : events.records()) {
+            record.commit();
+        }
+        evictStreamsAboveLimit();
+        maybeLogMetrics();
+    }
+
+    private void writeTypedExactlyOnce(CapturingEvents<BatchEvent> events) {
         final Map<String, List<PendingRecord<String>>> perTable = new LinkedHashMap<>();
         final ZerobusHandledRecords.Batch batch = handledRecords.batch();
         int alreadyDelivered = 0;
@@ -406,11 +430,6 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         }
 
         writeExactlyOnce(perTable, streams, alreadyDelivered);
-        for (BatchEvent record : events.records()) {
-            record.commit();
-        }
-        evictStreamsAboveLimit();
-        maybeLogMetrics();
     }
 
     /**
@@ -420,6 +439,21 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      * A delete and the tombstone that follows it have event positions of their own, which the connector numbers.
      */
     private <P> void handleEnvelopeExactlyOnce(ZerobusEnvelopeSerializer<P> serializer, CapturingEvents<BatchEvent> events) {
+        final List<ReentrantLock> locks = lockTables(events);
+        try {
+            writeEnvelopeExactlyOnce(serializer, events);
+        }
+        finally {
+            locks.forEach(ReentrantLock::unlock);
+        }
+        for (BatchEvent record : events.records()) {
+            record.commit();
+        }
+        evictEnvelopeStreamsAboveLimit();
+        maybeLogMetrics();
+    }
+
+    private <P> void writeEnvelopeExactlyOnce(ZerobusEnvelopeSerializer<P> serializer, CapturingEvents<BatchEvent> events) {
         final Map<String, List<PendingRecord<P>>> perTable = new LinkedHashMap<>();
         final ZerobusHandledRecords.Batch batch = handledRecords.batch();
         int alreadyDelivered = 0;
@@ -461,11 +495,34 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         }
 
         writeExactlyOnce(perTable, envelopeStreams, alreadyDelivered);
+    }
+
+    /**
+     * Locks the tables that the records of {@code events} go to, in the order of their names, so that two tasks that write
+     * to the same table do not interleave their records: each table's records are logged with the offsets the stream will
+     * assign, then sent and flushed, while the lock is held. Tasks that write to other tables are not held up.
+     *
+     * @return the locks, which the caller unlocks after the batch is flushed
+     */
+    private List<ReentrantLock> lockTables(CapturingEvents<BatchEvent> events) {
+        final TreeSet<String> tables = new TreeSet<>();
         for (BatchEvent record : events.records()) {
-            record.commit();
+            final String table = resolveTable(record.destination());
+            if (table != null) {
+                tables.add(table);
+            }
         }
-        evictEnvelopeStreamsAboveLimit();
-        maybeLogMetrics();
+        final List<ReentrantLock> locks = new ArrayList<>(tables.size());
+        for (String table : tables) {
+            final ReentrantLock lock = tableLock(table);
+            lock.lock();
+            locks.add(lock);
+        }
+        return locks;
+    }
+
+    private ReentrantLock tableLock(String table) {
+        return tableLocks.computeIfAbsent(table, t -> new ReentrantLock());
     }
 
     /**
@@ -508,7 +565,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         long lastSourceTsMs = -1L;
         for (Map.Entry<String, List<PendingRecord<P>>> tableRecords : perTable.entrySet()) {
             final String table = tableRecords.getKey();
-            final ZerobusStreamHandle<P> stream = (ZerobusStreamHandle<P>) openStreams.get(table);
+            final ZerobusStreamHandle<P> stream = (ZerobusStreamHandle<P>) openStream(openStreams, table);
             long expected = nextOffsets.get(table);
             try {
                 for (PendingRecord<P> pending : tableRecords.getValue()) {
@@ -540,7 +597,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
                 for (Map.Entry<String, List<PendingRecord<P>>> tableRecords : perTable.entrySet()) {
                     final String table = tableRecords.getKey();
                     try {
-                        ackWaits.await(table, tableRecords.getValue().size(), config.getFlushWarnThresholdMs(), () -> openStreams.get(table).flush());
+                        ackWaits.await(table, tableRecords.getValue().size(), config.getFlushWarnThresholdMs(), () -> openStream(openStreams, table).flush());
                         unflushed.remove(table);
                     }
                     catch (Exception e) {
@@ -1069,7 +1126,41 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     }
 
     private ZerobusStreamHandle<String> stream(String table) {
-        return streams.computeIfAbsent(table, this::createStream);
+        return openStream(streams, table, this::createStream);
+    }
+
+    /** @return the open stream of {@code table}, or {@code null}; the maps of streams are shared by the threads of the tasks */
+    private static <S> S openStream(Map<String, S> openStreams, String table) {
+        synchronized (openStreams) {
+            return openStreams.get(table);
+        }
+    }
+
+    /**
+     * Returns the open stream of {@code table}, or opens one. The stream is opened without holding the map, since opening a
+     * persistent stream can wait for the server to release it; if another task opened one meanwhile, that one is kept.
+     */
+    private <S extends ZerobusStreamHandle<?>> S openStream(Map<String, S> openStreams, String table, Function<String, ? extends S> opener) {
+        final S open = openStream(openStreams, table);
+        if (open != null) {
+            return open;
+        }
+        final S opened = opener.apply(table);
+        final S existing;
+        synchronized (openStreams) {
+            existing = openStreams.putIfAbsent(table, opened);
+        }
+        if (existing == null) {
+            return opened;
+        }
+        try {
+            opened.close();
+            metrics.streamClosed();
+        }
+        catch (Exception e) {
+            LOGGER.warn("Could not close a second Zerobus stream for table '{}'", table, e);
+        }
+        return existing;
     }
 
     /**
@@ -1094,23 +1185,43 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         if (limit <= 0) {
             return;
         }
-        final var iterator = openStreams.entrySet().iterator();
-        while (openStreams.size() > limit && iterator.hasNext()) {
-            final var eldest = iterator.next();
+        final List<String> eldest;
+        synchronized (openStreams) {
+            if (openStreams.size() <= limit) {
+                return;
+            }
+            eldest = new ArrayList<>(openStreams.keySet()).subList(0, openStreams.size() - limit);
+        }
+        for (String table : eldest) {
+            // A table whose lock another task holds is writing to its stream, which is evicted after a later batch instead.
+            final ReentrantLock lock = tableLock(table);
+            if (!lock.tryLock()) {
+                continue;
+            }
             try {
-                eldest.getValue().flush();
-                eldest.getValue().close();
-                metrics.streamClosed();
-                LOGGER.debug("Closed least recently used Zerobus stream for table '{}' to stay within {} open streams",
-                        eldest.getKey(), limit);
+                final ZerobusStreamHandle<?> stream;
+                synchronized (openStreams) {
+                    stream = openStreams.remove(table);
+                }
+                if (stream == null) {
+                    continue;
+                }
+                try {
+                    stream.flush();
+                    stream.close();
+                    metrics.streamClosed();
+                    LOGGER.debug("Closed least recently used Zerobus stream for table '{}' to stay within {} open streams", table, limit);
+                }
+                catch (Exception e) {
+                    // An eviction failure must not fail the batch: the records were already flushed and
+                    // committed, and the stream is dropped from the map either way.
+                    LOGGER.warn("Could not cleanly close Zerobus stream for table '{}' during eviction", table, e);
+                }
+                forgetExactlyOnceStream(table);
             }
-            catch (Exception e) {
-                // An eviction failure must not fail the batch: the records were already flushed and
-                // committed, and the stream is dropped from the map either way.
-                LOGGER.warn("Could not cleanly close Zerobus stream for table '{}' during eviction", eldest.getKey(), e);
+            finally {
+                lock.unlock();
             }
-            forgetExactlyOnceStream(eldest.getKey());
-            iterator.remove();
         }
     }
 
@@ -1139,7 +1250,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      */
     @SuppressWarnings("unchecked")
     private <P> ZerobusStreamHandle<P> envelopeStream(ZerobusEnvelopeSerializer<P> serializer, String table) {
-        return (ZerobusStreamHandle<P>) envelopeStreams.computeIfAbsent(table, t -> {
+        return (ZerobusStreamHandle<P>) openStream(envelopeStreams, table, t -> {
             if (config.isExactlyOnce()) {
                 return openPersistentStream(t, serializer::openPersistentStream);
             }
