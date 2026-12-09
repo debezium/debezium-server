@@ -1,15 +1,13 @@
 # =============================================================================
 # Debezium Server -> Databricks Zerobus Ingest (Kafka-compatible endpoint)
 # =============================================================================
-# Replace every <PLACEHOLDER>. The Kafka Producer API of Zerobus is in Beta and
-# requires the `enableZerobusKafkaIngress` region flag to be enabled for your
-# workspace (ask in #lakeflow-connect-zerobus).
+# Replace every <PLACEHOLDER>.
 #
 # Prerequisites on Databricks:
-#   - Workspace in a Zerobus-GA region (AWS/Azure).
+#   - Workspace in a region where Zerobus Ingest is available.
 #   - A service principal with, on the target table's catalog/schema/table:
 #       USE CATALOG, USE SCHEMA, SELECT, MODIFY   (NOT ALL_PRIVILEGES)
-#   - A UC MANAGED Delta table, same region as the workspace,
+#   - A UC managed Delta table or streaming table in a supported region,
 #     WITHOUT Change Data Feed and WITHOUT column mapping.
 
 # ---- Source: PostgreSQL CDC -------------------------------------------------
@@ -56,9 +54,9 @@ debezium.format.key.schemas.enable=false
 debezium.format.value.schemas.enable=false
 
 # =============================================================================
-# Sink option A (RECOMMENDED / GA): gRPC via the Zerobus Java SDK.
-# Works today without the Kafka beta flag. Uncomment this block and comment out
-# the Kafka block below. One stream is opened per resolved table.
+# Sink option A (recommended): gRPC via the Zerobus Java SDK.
+# Uncomment this block and comment out the Kafka block below.
+# One stream is opened per resolved table.
 # =============================================================================
 # debezium.sink.type=zerobus
 # debezium.sink.zerobus.endpoint=<WORKSPACE_ID>.zerobus.<REGION>.cloud.databricks.com
@@ -89,8 +87,8 @@ debezium.format.value.schemas.enable=false
 # to deduplicate downstream; source offsets commit only after the complete batch succeeds.
 
 # =============================================================================
-# Sink option B (GA): REST API. No persistent connection, no Kafka flag.
-# POSTs one record per request to /zerobus/v1/tables/<table>/insert.
+# Sink option B: REST API. No persistent connection.
+# The sink POSTs one record per request to /zerobus/v1/tables/<table>/insert.
 # =============================================================================
 # debezium.sink.type=zerobus-rest
 # debezium.sink.zerobus-rest.uri=https://<WORKSPACE_ID>.zerobus.<REGION>.cloud.databricks.com
@@ -101,8 +99,7 @@ debezium.format.value.schemas.enable=false
 # debezium.sink.zerobus-rest.table=<CATALOG>.<SCHEMA>.<TABLE>
 
 # =============================================================================
-# Sink option C (BETA): native Kafka producer -> Zerobus Kafka endpoint.
-# Requires the `enableZerobusKafkaIngress` region flag.
+# Sink option C: native Kafka producer -> Zerobus Kafka-compatible endpoint.
 # =============================================================================
 # ---- Sink: native Kafka producer pointed at the Zerobus Kafka endpoint ------
 debezium.sink.type=kafka
@@ -111,6 +108,12 @@ debezium.sink.kafka.producer.security.protocol=SASL_SSL
 debezium.sink.kafka.producer.sasl.mechanism=OAUTHBEARER
 debezium.sink.kafka.producer.key.serializer=org.apache.kafka.common.serialization.StringSerializer
 debezium.sink.kafka.producer.value.serializer=org.apache.kafka.common.serialization.StringSerializer
+# Zerobus requires these three: it rejects the InitProducerId request of an
+# idempotent producer (Kafka clients enable idempotence by default) and
+# compressed record batches.
+debezium.sink.kafka.producer.acks=all
+debezium.sink.kafka.producer.enable.idempotence=false
+debezium.sink.kafka.producer.compression.type=none
 
 # OAuth via the Databricks service principal, scoped to the Zerobus audience.
 debezium.sink.kafka.producer.sasl.login.callback.handler.class=io.debezium.server.databricks.zerobus.ZerobusOAuthBearerLoginCallbackHandler
