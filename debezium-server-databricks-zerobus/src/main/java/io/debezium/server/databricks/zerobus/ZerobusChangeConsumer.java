@@ -113,9 +113,10 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     long resumeRetryIntervalMs = 5_000L;
     // How often the engine commits the source offsets: the source replays at most the records sent since then.
     long offsetFlushIntervalMs = DEFAULT_OFFSET_FLUSH_INTERVAL_MS;
-    // Per table, since the stream was resumed: the replayed records the state did not know, since the last one it knew;
-    // and how many replayed records were written again because the state no longer kept their entries.
-    private final Map<String, Long> unknownReplayed = new ConcurrentHashMap<>();
+    // Per table, since the stream was resumed: per source partition, the replayed records the state did not know, since
+    // the last one of that partition it knew; and how many replayed records were written again because the state no
+    // longer kept their entries.
+    private final Map<String, Map<String, Long>> unknownReplayed = new ConcurrentHashMap<>();
     final Map<String, Long> writtenAgain = new ConcurrentHashMap<>();
     // Per table: how many entries were dropped while their records' offsets were not committed, how many of them were
     // reported, and when.
@@ -625,10 +626,11 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      * Returns {@code true}, and counts the record as consumed, if the server already has a record of
      * {@code table} with the key of {@code position}, so that the source replayed it and the sink skips it.
      * <p>
-     * The source replays the records of a table in the order the sink sent them. So the replayed records that the state
-     * did not know, and that come before one it knew, were sent before that one and are already in the table: the state
-     * no longer kept their entries, and they are written again. That is reported, because the table then holds
-     * duplicates.
+     * The source replays the records of a partition in the order the sink sent them. So the replayed records that the
+     * state did not know, and that come before one of the same partition it knew, were sent before that one and are
+     * already in the table: the state no longer kept their entries, and they are written again. That is reported,
+     * because the table then holds duplicates. The records of another partition, such as the new records of a task
+     * whose replay is over, say nothing about it.
      */
     private boolean skipIfDelivered(String table, Position position) {
         final String key = position.key();
@@ -638,7 +640,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         }
         final Integer remaining = delivered.get(key);
         if (remaining == null) {
-            unknownReplayed.merge(table, 1L, Long::sum);
+            unknownReplayed.computeIfAbsent(table, t -> new ConcurrentHashMap<>()).merge(position.partition(), 1L, Long::sum);
             return false;
         }
         if (remaining <= 1) {
@@ -648,7 +650,8 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
             delivered.put(key, remaining - 1);
         }
         exactlyOnceStates.get(table).replayed(key, position.sequence());
-        final Long unknown = unknownReplayed.remove(table);
+        final Map<String, Long> unknownOfTable = unknownReplayed.get(table);
+        final Long unknown = unknownOfTable != null ? unknownOfTable.remove(position.partition()) : null;
         if (unknown != null) {
             writtenAgain.merge(table, unknown, Long::sum);
             LOGGER.warn("The source replayed {} records of table '{}' that the server already has, but whose entries the exactly-once "
