@@ -35,6 +35,9 @@ import org.slf4j.LoggerFactory;
  * debezium.sink.kafka.producer.bootstrap.servers=&lt;workspace-id&gt;.zerobus.&lt;region&gt;.cloud.databricks.com:9092
  * debezium.sink.kafka.producer.security.protocol=SASL_SSL
  * debezium.sink.kafka.producer.sasl.mechanism=OAUTHBEARER
+ * debezium.sink.kafka.producer.acks=all
+ * debezium.sink.kafka.producer.enable.idempotence=false
+ * debezium.sink.kafka.producer.compression.type=none
  * debezium.sink.kafka.producer.sasl.login.callback.handler.class=io.debezium.server.databricks.zerobus.ZerobusOAuthBearerLoginCallbackHandler
  * debezium.sink.kafka.producer.sasl.jaas.config=org.apache.kafka.common.security.oauthbearer.OAuthBearerLoginModule required \
  *   workspaceUrl="https://&lt;workspace-host&gt;" workspaceId="&lt;workspace-id&gt;" \
