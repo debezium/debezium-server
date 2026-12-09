@@ -9,6 +9,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.lang.reflect.Field;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -18,7 +19,11 @@ import java.util.Optional;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 
+import org.apache.kafka.connect.data.Schema;
+import org.apache.kafka.connect.data.SchemaBuilder;
+import org.apache.kafka.connect.data.Struct;
 import org.apache.kafka.connect.source.SourceRecord;
+import org.eclipse.microprofile.config.Config;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -27,8 +32,12 @@ import com.databricks.zerobus.ZerobusException;
 import io.debezium.DebeziumException;
 import io.debezium.config.Configuration;
 import io.debezium.doc.FixFor;
+import io.debezium.engine.DebeziumEngine.CommittedOffsets;
 import io.debezium.runtime.BatchEvent;
 import io.debezium.runtime.CapturingEvents;
+import io.debezium.server.databricks.zerobus.metrics.ZerobusSinkMetrics;
+import io.smallrye.config.PropertiesConfigSource;
+import io.smallrye.config.SmallRyeConfigBuilder;
 
 /**
  * Tests exactly-once delivery against a fake Zerobus server, which commits a stream's records only when the stream is
@@ -40,6 +49,7 @@ import io.debezium.runtime.CapturingEvents;
 class ZerobusExactlyOnceDeliveryTest {
 
     private static final String TABLE = "main.cdc.customers";
+    private static final Map<String, ?> PARTITION = Map.of("server", "inventory");
 
     @TempDir
     Path stateDir;
@@ -94,17 +104,16 @@ class ZerobusExactlyOnceDeliveryTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void reportsTheEntriesDroppedWhileTheirOffsetsMayNotBeCommitted() throws Exception {
-        final TestConsumer first = consumer("typed", "json", 2);
-        // The offsets of a batch are committed after it, so dropping the entry of event 0 from the same batch is unsafe.
-        first.handle(events(typed(0, 1, 2)));
-        assertThat(first.droppedUncommitted).containsExactly(Map.entry(TABLE, 1L));
-        first.close();
+    void reportsTheEntriesDroppedBeforeACommitCoveredThem() throws Exception {
+        final TestConsumer consumer = consumer("typed", "json", 2);
+        // No commit covered event 0 when the state dropped its entry, so a crash could make the sink write it again.
+        consumer.handle(events(typed(0, 1, 2)));
+        assertThat(consumer.droppedUncommitted).containsExactly(Map.entry(TABLE, 1L));
 
-        // After a restart, dropping the entries that an earlier run logged is not reported.
-        final TestConsumer second = consumer("typed", "json", 2);
-        second.handle(events(typed(3)));
-        assertThat(second.droppedUncommitted).isEmpty();
+        // Once a commit covered the records, their entries are dropped, and the next records fit.
+        consumer.offsetsCommitted(committed(Map.of(PARTITION, offset(2))));
+        consumer.handle(events(typed(3, 4)));
+        assertThat(consumer.droppedUncommitted).containsExactly(Map.entry(TABLE, 1L));
     }
 
     @Test
@@ -205,16 +214,91 @@ class ZerobusExactlyOnceDeliveryTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void doesNotSkipSnapshotRecords() throws Exception {
+    void writesTheRecordsWithoutAnEventPositionAtLeastOnce() throws Exception {
         final TestConsumer first = consumer("typed", "json");
-        first.handle(events(event(0, "{\"id\":0}", Map.of("lsn", 0L, "snapshot", "true"))));
+        first.handle(events(event(0, "{\"id\":0}", Map.of("lsn", 0L, "snapshot", "true"), null)));
         first.close();
 
         final TestConsumer second = consumer("typed", "json");
-        second.handle(events(event(0, "{\"id\":0}", Map.of("lsn", 0L, "snapshot", "true"))));
+        second.handle(events(event(0, "{\"id\":0}", Map.of("lsn", 0L, "snapshot", "true"), null)));
 
-        // Snapshot records share their offset, so a restarted snapshot is written again.
+        // A snapshot record has no event position, so a restarted snapshot is written again.
         assertThat(table().committedIds()).containsExactly(0L, 0L);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void skipsNoUnsentRecordOfATransactionReplayedFromTheMiddle() throws Exception {
+        // OpenLogReplicator-like: the ten changes of a transaction share the transaction's SCN, and only their index within
+        // the transaction tells them apart, in the offset and in the event position.
+        final TestConsumer first = consumer("typed", "json");
+        first.handle(events(transaction(0, 1, 2, 3, 4)));
+        // A crash after the next batch was sent, but before the server committed more than two of its changes.
+        table().commitOnlyTheFirstOnNextFlush(2);
+        assertThatThrownBy(() -> first.handle(events(transaction(5, 6, 7, 8, 9)))).isInstanceOf(DebeziumException.class);
+
+        // The engine had stored the offset of change 2, in the middle of the transaction, but the sink stopped before it
+        // learned it, so the state still has the entries of changes 0 to 6. The source resumes after change 2: 3 to 6 are in
+        // the table, 7 to 9 never landed.
+        final TestConsumer second = consumer("typed", "json");
+        second.handle(events(transaction(3, 4, 5, 6, 7, 8, 9)));
+
+        assertThat(table().committedIds()).containsExactly(0L, 1L, 2L, 3L, 4L, 5L, 6L, 7L, 8L, 9L);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void dropsTheEntriesThatACommitCovered() throws Exception {
+        final TestConsumer first = consumer("typed", "json");
+        // The last record of the batch has no event position and is not logged, but a commit of its offset covers the others.
+        first.handle(events(event(0, "{\"id\":0}", offset(0), position(0)), event(1, "{\"id\":1}", offset(1), position(1)),
+                event(2, "{\"id\":2}", offset(2), null)));
+        first.offsetsCommitted(committed(Map.of(PARTITION, offset(2))));
+        first.handle(events(typed(3, 4)));
+        // A commit of another partition, or of an offset the sink did not handle, covers nothing.
+        first.offsetsCommitted(committed(Map.of(Map.of("server", "other"), offset(4), PARTITION, offset(99))));
+        first.close();
+
+        try (ZerobusExactlyOnceState state = ZerobusExactlyOnceState.open(stateDir, TABLE, 100)) {
+            assertThat(state.reconcile(Optional.of(10L))).containsOnlyKeys(key(3), key(4));
+        }
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void resumesTheStreamOfAStateWrittenByAnEarlierVersionAndWritesItsReplayedRecordsAgain() throws Exception {
+        final TestConsumer first = consumer("typed", "json");
+        first.handle(events(typed(0, 1)));
+        first.close();
+        // The earlier version had no version line, and keyed its records by their source offset.
+        Files.writeString(stateDir.resolve(TABLE + ".log"), "S " + table().streamId + "\nR 1 " + "0".repeat(64) + "\n");
+
+        final TestConsumer second = consumer("typed", "json");
+        second.handle(events(typed(1, 2)));
+
+        assertThat(table().created).isEqualTo(1);
+        assertThat(table().committedIds()).containsExactly(0L, 1L, 1L, 2L);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void countsTheStreamingRecordsWrittenWithoutAnEventPosition() throws Exception {
+        final TestConsumer consumer = consumer("typed", "json");
+        consumer.handle(events(change(0, "c", position(0)), change(1, "u", null), change(2, "r", null), change(3, "d", null)));
+
+        // The snapshot read (op r) is not counted.
+        assertThat(consumer.metricsRecordsWithoutEventPosition()).isEqualTo(2);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
+    void requiresTheEventPositionsOfTheSource() {
+        assertThatThrownBy(() -> ZerobusChangeConsumer.requireEventPositions(config(Map.of())))
+                .isInstanceOf(DebeziumException.class)
+                .hasMessageContaining("debezium.source.event.position.enabled=true");
+        assertThatThrownBy(() -> ZerobusChangeConsumer.requireEventPositions(config(Map.of("debezium.source.event.position.enabled", "false"))))
+                .isInstanceOf(DebeziumException.class);
+        ZerobusChangeConsumer.requireEventPositions(config(Map.of("debezium.source.event.position.enabled", "true")));
     }
 
     @Test
@@ -336,6 +420,12 @@ class ZerobusExactlyOnceDeliveryTest {
 
     /** A consumer whose persistent streams live on the fake server. */
     private final class TestConsumer extends ZerobusChangeConsumer {
+        long metricsRecordsWithoutEventPosition() throws Exception {
+            final Field f = ZerobusChangeConsumer.class.getDeclaredField("metrics");
+            f.setAccessible(true);
+            return ((ZerobusSinkMetrics) f.get(this)).getTotalRecordsWithoutEventPosition();
+        }
+
         @Override
         <P> ZerobusPersistentStreamHandle<P> openOrResumePersistentStream(String table, ZerobusPersistentStreamHandle.Opener<P> opener,
                                                                           String streamId) {
@@ -391,26 +481,64 @@ class ZerobusExactlyOnceDeliveryTest {
     private static BatchEvent[] typed(long... ids) {
         final BatchEvent[] events = new BatchEvent[ids.length];
         for (int i = 0; i < ids.length; i++) {
-            events[i] = event(ids[i], "{\"id\":" + ids[i] + "}", Map.of("lsn", ids[i]));
+            events[i] = event(ids[i], "{\"id\":" + ids[i] + "}", offset(ids[i]), position(ids[i]));
         }
         return events;
     }
 
+    /** The changes of one transaction, as OpenLogReplicator sends them: one SCN, and an index within the transaction. */
+    private static BatchEvent[] transaction(long... indexes) {
+        final BatchEvent[] events = new BatchEvent[indexes.length];
+        for (int i = 0; i < indexes.length; i++) {
+            events[i] = event(indexes[i], "{\"id\":" + indexes[i] + "}", transactionOffset(indexes[i]),
+                    "1|server=inventory|olr1:scn=2995535;idx=" + indexes[i]);
+        }
+        return events;
+    }
+
+    private static Map<String, ?> transactionOffset(long index) {
+        return Map.of("scn", "2995535", "scn_idx", index);
+    }
+
+    private static Map<String, ?> offset(long id) {
+        return Map.of("lsn", id);
+    }
+
+    private static String position(long id) {
+        return "1|server=inventory|test1:lsn=" + id;
+    }
+
+    private static String key(long id) {
+        return ZerobusHandledRecords.sha256Hex(position(id));
+    }
+
     private static BatchEvent create(long id) {
-        return event(id, "{\"op\":\"c\",\"before\":null,\"after\":{\"id\":" + id + "}}", Map.of("lsn", id));
+        return event(id, "{\"op\":\"c\",\"before\":null,\"after\":{\"id\":" + id + "}}", offset(id), position(id) + "#1");
     }
 
     private static BatchEvent delete(long id) {
-        return event(id, "{\"op\":\"d\",\"before\":{\"id\":" + id + "},\"after\":null}", Map.of("lsn", id));
+        return event(id, "{\"op\":\"d\",\"before\":{\"id\":" + id + "},\"after\":null}", offset(id), position(id) + "#1");
     }
 
     private static BatchEvent tombstone(long id) {
-        return event(id, null, Map.of("lsn", id));
+        return event(id, null, offset(id), position(id) + "#2");
     }
 
-    private static BatchEvent event(long id, String value, Map<String, ?> offset) {
+    /** A change event whose value is a {@link Struct} with an {@code op} field, as the connectors send them. */
+    private static BatchEvent change(long id, String op, String position) {
+        final Schema schema = SchemaBuilder.struct().field("id", Schema.INT64_SCHEMA).field("op", Schema.STRING_SCHEMA).build();
+        final Struct value = new Struct(schema).put("id", id).put("op", op);
+        final SourceRecord record = new SourceRecord(PARTITION, offset(id), "inventory.customers", null, null, null, schema, value);
+        return event(record, "{\"id\":" + id + "}", value, position);
+    }
+
+    private static BatchEvent event(long id, String value, Map<String, ?> offset, String position) {
         final String key = "{\"id\":" + id + "}";
-        final SourceRecord record = new SourceRecord(Map.of("server", "inventory"), offset, "inventory.customers", null, null, key, null, value);
+        final SourceRecord record = new SourceRecord(PARTITION, offset, "inventory.customers", null, null, key, null, value);
+        return event(record, key, value, position);
+    }
+
+    private static BatchEvent event(SourceRecord record, Object key, Object value, String position) {
         return new BatchEvent() {
             @Override
             public Object key() {
@@ -438,9 +566,32 @@ class ZerobusExactlyOnceDeliveryTest {
             }
 
             @Override
+            public Optional<String> eventPosition() {
+                return Optional.ofNullable(position);
+            }
+
+            @Override
             public void commit() {
             }
         };
+    }
+
+    private static CommittedOffsets committed(Map<Map<String, ?>, Map<String, ?>> offsets) {
+        return new CommittedOffsets() {
+            @Override
+            public long id() {
+                return 1;
+            }
+
+            @Override
+            public Map<Map<String, ?>, Map<String, ?>> offsets() {
+                return offsets;
+            }
+        };
+    }
+
+    private static Config config(Map<String, String> properties) {
+        return new SmallRyeConfigBuilder().withSources(new PropertiesConfigSource(properties, "test", 100)).build();
     }
 
     private static CapturingEvents<BatchEvent> events(BatchEvent... records) {

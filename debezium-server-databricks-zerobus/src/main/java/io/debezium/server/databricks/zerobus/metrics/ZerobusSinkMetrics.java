@@ -44,6 +44,7 @@ public class ZerobusSinkMetrics implements ZerobusSinkMetricsMXBean {
 
     private final AtomicLong totalRecordsIngested = new AtomicLong();
     private final AtomicLong totalRecordsSkipped = new AtomicLong();
+    private final AtomicLong totalRecordsWithoutEventPosition = new AtomicLong();
     private final AtomicLong totalErrors = new AtomicLong();
     private final AtomicLong totalFlushes = new AtomicLong();
     private final AtomicLong totalInserts = new AtomicLong();
@@ -134,6 +135,11 @@ public class ZerobusSinkMetrics implements ZerobusSinkMetricsMXBean {
         totalRecordsSkipped.incrementAndGet();
     }
 
+    /** Records one record that exactly-once delivery writes without an event position, and therefore at least once. */
+    public void recordWithoutEventPosition() {
+        totalRecordsWithoutEventPosition.incrementAndGet();
+    }
+
     /** Records one ingestion or flush failure. */
     public void recordError() {
         totalErrors.incrementAndGet();
@@ -204,6 +210,11 @@ public class ZerobusSinkMetrics implements ZerobusSinkMetricsMXBean {
     @Override
     public long getTotalRecordsSkipped() {
         return totalRecordsSkipped.get();
+    }
+
+    @Override
+    public long getTotalRecordsWithoutEventPosition() {
+        return totalRecordsWithoutEventPosition.get();
     }
 
     @Override
