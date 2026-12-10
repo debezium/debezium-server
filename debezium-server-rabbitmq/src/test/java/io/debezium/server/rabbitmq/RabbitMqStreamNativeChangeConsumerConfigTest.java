@@ -8,6 +8,7 @@ package io.debezium.server.rabbitmq;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.Map;
 
@@ -115,5 +116,35 @@ public class RabbitMqStreamNativeChangeConsumerConfigTest {
                 "tls.enable", "true")));
         assertEquals(null, config.getKeyStoreType());
         assertEquals(null, config.getTrustStoreType());
+    }
+
+    @Test
+    public void testEnvironmentOptionDefaults() {
+        RabbitMqStreamNativeChangeConsumerConfig config = new RabbitMqStreamNativeChangeConsumerConfig(Configuration.from(Map.of()));
+        assertFalse(config.isLazyInitialization());
+        assertFalse(config.isForceLeaderForProducers());
+        assertEquals(1, config.getLocatorConnectionCount());
+        assertTrue(config.getClientProperties().isEmpty());
+    }
+
+    @Test
+    public void testEnvironmentOptionsResolved() {
+        RabbitMqStreamNativeChangeConsumerConfig config = new RabbitMqStreamNativeChangeConsumerConfig(Configuration.from(Map.of(
+                "lazyInitialization", "true",
+                "forceLeaderForProducers", "true",
+                "locatorConnectionCount", "3")));
+        assertTrue(config.isLazyInitialization());
+        assertTrue(config.isForceLeaderForProducers());
+        assertEquals(3, config.getLocatorConnectionCount());
+    }
+
+    @Test
+    public void testClientPropertiesResolved() {
+        RabbitMqStreamNativeChangeConsumerConfig config = new RabbitMqStreamNativeChangeConsumerConfig(Configuration.from(Map.of(
+                "clientProperty.connection_name", "debezium",
+                "clientProperty.app", "server")));
+        assertEquals(2, config.getClientProperties().size());
+        assertEquals("debezium", config.getClientProperties().get("connection_name"));
+        assertEquals("server", config.getClientProperties().get("app"));
     }
 }
