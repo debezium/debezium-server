@@ -6,6 +6,8 @@
 package io.debezium.server.rabbitmq;
 
 import java.time.Duration;
+import java.util.HashMap;
+import java.util.Map;
 
 import org.apache.kafka.common.config.ConfigDef;
 
@@ -203,6 +205,32 @@ public class RabbitMqStreamNativeChangeConsumerConfig {
             .withImportance(ConfigDef.Importance.MEDIUM)
             .withDescription("Client ID.");
 
+    public static final Field LAZY_INITIALIZATION = Field.create("lazyInitialization")
+            .withDisplayName("Lazy Initialization")
+            .withType(ConfigDef.Type.BOOLEAN)
+            .withDefault(false)
+            .withWidth(ConfigDef.Width.SHORT)
+            .withImportance(ConfigDef.Importance.LOW)
+            .withDescription("Defer the connection to the broker until the first use.");
+
+    public static final Field FORCE_LEADER_FOR_PRODUCERS = Field.create("forceLeaderForProducers")
+            .withDisplayName("Force Leader For Producers")
+            .withType(ConfigDef.Type.BOOLEAN)
+            .withDefault(false)
+            .withWidth(ConfigDef.Width.SHORT)
+            .withImportance(ConfigDef.Importance.MEDIUM)
+            .withDescription("Force producers to connect to the stream leader node.");
+
+    public static final Field LOCATOR_CONNECTION_COUNT = Field.create("locatorConnectionCount")
+            .withDisplayName("Locator Connection Count")
+            .withType(ConfigDef.Type.INT)
+            .withDefault(1)
+            .withWidth(ConfigDef.Width.SHORT)
+            .withImportance(ConfigDef.Importance.LOW)
+            .withDescription("Number of locator connections to use.");
+
+    public static final String CLIENT_PROPERTY_PREFIX = "clientProperty";
+
     public static final Field STREAM = Field.create("stream")
             .withDisplayName("Stream")
             .withType(ConfigDef.Type.STRING)
@@ -357,6 +385,10 @@ public class RabbitMqStreamNativeChangeConsumerConfig {
     private int requestedHeartbeat;
     private int requestedMaxFrameSize;
     private String id;
+    private boolean lazyInitialization;
+    private boolean forceLeaderForProducers;
+    private int locatorConnectionCount;
+    private Map<String, String> clientProperties;
     private String stream;
     private Duration streamMaxAge;
     private String streamMaxLength;
@@ -406,6 +438,10 @@ public class RabbitMqStreamNativeChangeConsumerConfig {
         requestedHeartbeat = config.getInteger(REQUESTED_HEARTBEAT, 60);
         requestedMaxFrameSize = config.getInteger(REQUESTED_MAX_FRAME_SIZE, 0);
         id = config.getString(ID);
+        lazyInitialization = config.getBoolean(LAZY_INITIALIZATION, false);
+        forceLeaderForProducers = config.getBoolean(FORCE_LEADER_FOR_PRODUCERS, false);
+        locatorConnectionCount = config.getInteger(LOCATOR_CONNECTION_COUNT, 1);
+        clientProperties = new HashMap<>(config.subset(CLIENT_PROPERTY_PREFIX, true).asMap());
         stream = config.getString(STREAM);
 
         // Parse Duration from string if present
@@ -564,6 +600,22 @@ public class RabbitMqStreamNativeChangeConsumerConfig {
 
     public String getId() {
         return id;
+    }
+
+    public boolean isLazyInitialization() {
+        return lazyInitialization;
+    }
+
+    public boolean isForceLeaderForProducers() {
+        return forceLeaderForProducers;
+    }
+
+    public int getLocatorConnectionCount() {
+        return locatorConnectionCount;
+    }
+
+    public Map<String, String> getClientProperties() {
+        return clientProperties;
     }
 
     public String getStream() {

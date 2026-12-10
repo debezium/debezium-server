@@ -199,7 +199,7 @@ public class RabbitMqStreamNativeChangeConsumer extends BaseChangeConsumer imple
                         .environmentBuilder();
             }
 
-            environment = environmentBuilder
+            environmentBuilder = environmentBuilder
                     .host(entryPoint.host())
                     .port(entryPoint.port())
                     .addressResolver(address -> entryPoint)
@@ -213,7 +213,15 @@ public class RabbitMqStreamNativeChangeConsumer extends BaseChangeConsumer imple
                     .maxTrackingConsumersByConnection(config.getMaxTrackingConsumersByConnection())
                     .maxConsumersByConnection(config.getMaxConsumersByConnection())
                     .id(config.getId())
-                    .build();
+                    .lazyInitialization(config.isLazyInitialization())
+                    .forceLeaderForProducers(config.isForceLeaderForProducers())
+                    .locatorConnectionCount(config.getLocatorConnectionCount());
+
+            if (!config.getClientProperties().isEmpty()) {
+                environmentBuilder = environmentBuilder.clientProperties(config.getClientProperties());
+            }
+
+            environment = environmentBuilder.build();
         }
         catch (StreamException | IllegalArgumentException e) {
             throw new DebeziumException(e);
@@ -381,6 +389,9 @@ public class RabbitMqStreamNativeChangeConsumer extends BaseChangeConsumer imple
                 RabbitMqStreamNativeChangeConsumerConfig.REQUESTED_HEARTBEAT,
                 RabbitMqStreamNativeChangeConsumerConfig.REQUESTED_MAX_FRAME_SIZE,
                 RabbitMqStreamNativeChangeConsumerConfig.ID,
+                RabbitMqStreamNativeChangeConsumerConfig.LAZY_INITIALIZATION,
+                RabbitMqStreamNativeChangeConsumerConfig.FORCE_LEADER_FOR_PRODUCERS,
+                RabbitMqStreamNativeChangeConsumerConfig.LOCATOR_CONNECTION_COUNT,
                 RabbitMqStreamNativeChangeConsumerConfig.STREAM,
                 RabbitMqStreamNativeChangeConsumerConfig.STREAM_MAX_AGE,
                 RabbitMqStreamNativeChangeConsumerConfig.STREAM_MAX_LENGTH,
