@@ -33,6 +33,7 @@
         <sink.rocketmq.scope>compile</sink.rocketmq.scope>
         <sink.milvus.scope>compile</sink.milvus.scope>
         <sink.qdrant.scope>compile</sink.qdrant.scope>
+        <sink.pinecone.scope>compile</sink.pinecone.scope>
         <sink.instructlab.scope>compile</sink.instructlab.scope>
         <sink.fluss.scope>compile</sink.fluss.scope>
         <sink.jdbc.scope>compile</sink.jdbc.scope>
@@ -174,6 +175,11 @@
         </dependency>
         <dependency>
             <groupId>io.debezium</groupId>
+            <artifactId>debezium-server-pinecone</artifactId>
+            <scope>${sink.pinecone.scope}</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.debezium</groupId>
             <artifactId>debezium-server-instructlab</artifactId>
             <scope>${sink.instructlab.scope}</scope>
         </dependency>
@@ -301,6 +307,7 @@
                 <sink.rocketmq.scope>test</sink.rocketmq.scope>
                 <sink.milvus.scope>test</sink.milvus.scope>
                 <sink.qdrant.scope>test</sink.qdrant.scope>
+                <sink.pinecone.scope>test</sink.pinecone.scope>
                 <sink.instructlab.scope>test</sink.instructlab.scope>
                 <sink.fluss.scope>test</sink.fluss.scope>
                 <sink.jdbc.scope>test</sink.jdbc.scope>
@@ -458,6 +465,13 @@
             <id>sink-qdrant</id>
             <properties>
                 <sink.qdrant.scope>compile</sink.qdrant.scope>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>sink-pinecone</id>
+            <properties>
+                <sink.pinecone.scope>compile</sink.pinecone.scope>
             </properties>
         </profile>
 
