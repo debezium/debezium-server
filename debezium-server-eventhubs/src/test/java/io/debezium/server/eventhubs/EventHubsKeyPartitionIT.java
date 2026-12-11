@@ -269,6 +269,24 @@ public class EventHubsKeyPartitionIT {
     }
 
     @Test
+    public void shouldUseRecordPartitionOrNoPartitionWithPartitionIdRouting() {
+        startSink(Map.of("dynamicpartitionrouting", "partitionid"));
+
+        sink.handle(events(List.of(event("key-1", "partition", 3), event("key-2", "none", null))));
+
+        assertThat(partitionBatches()).hasSize(2);
+        assertThat(commits).isEqualTo(2);
+        final List<PartitionEvent> received = receive();
+        assertThat(received).extracting(EventHubsKeyPartitionIT::body).containsExactlyInAnyOrder("partition", "none");
+        assertThat(received).allSatisfy(event -> {
+            assertThat(event.getData().getPartitionKey()).isNull();
+            if ("partition".equals(body(event))) {
+                assertThat(partitionId(event)).isEqualTo("3");
+            }
+        });
+    }
+
+    @Test
     public void shouldPreferConfiguredPartitionId() {
         startSink(Map.of("dynamicpartitionrouting", "keypartition", "partitionid", "1"));
 
