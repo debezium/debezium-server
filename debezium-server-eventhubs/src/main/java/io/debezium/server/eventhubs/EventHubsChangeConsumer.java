@@ -202,7 +202,8 @@ public class EventHubsChangeConsumer extends BaseChangeConsumer
                             }
                             break;
                         case PARTITIONID:
-                            targetPartitionId = record.partition();
+                            // A record has no partition unless a transformation such as PartitionRouting sets one
+                            targetPartitionId = getPartitionId(record);
                             break;
                         // Takes the key and partition from the record like DEFAULT, only the batching of keys differs
                         case KEYPARTITION:
