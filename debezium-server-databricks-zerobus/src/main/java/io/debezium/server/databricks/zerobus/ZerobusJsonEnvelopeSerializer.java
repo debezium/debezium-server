@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 
+import com.databricks.zerobus.PersistentStreamBuilder;
 import com.databricks.zerobus.StreamConfigurationOptions;
 import com.databricks.zerobus.ZerobusJsonStream;
 import com.databricks.zerobus.ZerobusSdk;
@@ -61,6 +62,11 @@ final class ZerobusJsonEnvelopeSerializer implements ZerobusEnvelopeSerializer<S
                                                   String clientId, String clientSecret) {
         ZerobusJsonStream stream = sdk.createJsonStream(table, clientId, clientSecret, options).join();
         return new ZerobusJsonStreamHandle(stream);
+    }
+
+    @Override
+    public ZerobusPersistentStreamHandle<String> openPersistentStream(PersistentStreamBuilder builder, String streamId) {
+        return ZerobusPersistentStreamHandle.openJson(builder, streamId);
     }
 
     private void setFlexibleField(ObjectNode root, String fieldName, JsonNode value) {

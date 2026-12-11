@@ -5,6 +5,7 @@
  */
 package io.debezium.server.databricks.zerobus;
 
+import com.databricks.zerobus.PersistentStreamBuilder;
 import com.databricks.zerobus.StreamConfigurationOptions;
 import com.databricks.zerobus.ZerobusSdk;
 
@@ -32,6 +33,12 @@ interface ZerobusEnvelopeSerializer<P> {
     /** Opens a Zerobus stream bound to {@code table} that accepts this strategy's encoding. */
     ZerobusStreamHandle<P> openStream(ZerobusSdk sdk, String table, StreamConfigurationOptions options,
                                       String clientId, String clientSecret);
+
+    /**
+     * Creates ({@code streamId == null}) or resumes a persistent stream that accepts this strategy's
+     * encoding, for exactly-once delivery.
+     */
+    ZerobusPersistentStreamHandle<P> openPersistentStream(PersistentStreamBuilder builder, String streamId);
 
     /**
      * Creates the single serializer the configured {@code record.format} selects, so only the chosen

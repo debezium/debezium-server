@@ -16,7 +16,7 @@
         <version.rabbitmq>5.34.0</version.rabbitmq>
         <version.lz4>1.11.4</version.lz4>
         <version.kinesis>${version.aws}</version.kinesis>
-        <version.zerobus.sdk>1.3.0</version.zerobus.sdk>
+        <version.zerobus.sdk>1.10.0</version.zerobus.sdk>
         <version.zerobus.protobuf>4.33.2</version.zerobus.protobuf>
         <version.sqs>${version.aws}</version.sqs>
         <version.sns>${version.aws}</version.sns>
