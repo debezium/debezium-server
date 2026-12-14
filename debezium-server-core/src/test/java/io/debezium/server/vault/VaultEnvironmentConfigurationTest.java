@@ -6,6 +6,7 @@
 package io.debezium.server.vault;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.IOException;
 import java.io.OutputStream;
@@ -13,8 +14,11 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.AfterEach;
@@ -49,9 +53,12 @@ public class VaultEnvironmentConfigurationTest {
     private String address;
     private Path tokenFile;
     private final AtomicReference<String> loginBody = new AtomicReference<>();
+    private final CountDownLatch releaseSlowAnswer = new CountDownLatch(1);
+    private static final AtomicReference<String> expectedToken = new AtomicReference<>(CLIENT_TOKEN);
 
     @BeforeEach
     public void startServer() throws IOException {
+        expectedToken.set(CLIENT_TOKEN);
         tokenFile = Files.writeString(tokenDirectory.resolve("token"), SERVICE_ACCOUNT_TOKEN);
 
         server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -63,12 +70,28 @@ public class VaultEnvironmentConfigurationTest {
                 "{\"data\":{\"username\":\"v-pipeline-abc\",\"password\":\"db-secret\"}}"));
         server.createContext("/v1/secret/data/kafka", exchange -> respond(exchange, authorized(exchange) ? 200 : 403,
                 "{\"data\":{\"data\":{\"password\":\"kafka-secret\"},\"metadata\":{\"version\":1}}}"));
+        // Sends its headers and the start of a body, then nothing more until the test is over.
+        server.createContext("/v1/slow", exchange -> {
+            exchange.getRequestBody().readAllBytes();
+            exchange.getResponseHeaders().set("Content-Type", "application/json");
+            // A length of 0 means a body of unknown length, sent in chunks.
+            exchange.sendResponseHeaders(authorized(exchange) ? 200 : 403, 0);
+            try (OutputStream out = exchange.getResponseBody()) {
+                out.write("{\"data\":{".getBytes(StandardCharsets.UTF_8));
+                out.flush();
+                releaseSlowAnswer.await();
+            }
+            catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        });
         server.start();
         address = "http://127.0.0.1:" + server.getAddress().getPort();
     }
 
     @AfterEach
     public void stopServer() {
+        releaseSlowAnswer.countDown();
         server.stop(0);
     }
 
@@ -134,6 +157,92 @@ public class VaultEnvironmentConfigurationTest {
         assertThat(config.getValue("debezium.sink.kafka.producer.sasl.jaas.config", String.class)).isEqualTo("password=\"kafka-secret\";");
     }
 
+    @Test
+    public void shouldExpandAnAuthenticationTokenFromAnotherProperty() {
+        Map<String, String> environment = new HashMap<>();
+        environment.put("DEBEZIUM_VAULT_NAMES", "ecommerce");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_ADDRESS", address);
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_PATH", "db/ecommerce/creds/pipeline");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_METHOD", "token");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_TOKEN", "${sso.token}");
+
+        Map<String, String> properties = Map.of(
+                "sso.token", CLIENT_TOKEN,
+                "debezium.source.database.password", "${vault::ecommerce/password}");
+        for (SmallRyeConfig config : configurations(environment, properties)) {
+            assertThat(config.getValue("debezium.source.database.password", String.class)).isEqualTo("db-secret");
+        }
+    }
+
+    @Test
+    public void shouldNotExpandAnEscapedDollarTwice() {
+        expectedToken.set("abc${x}");
+        Map<String, String> environment = new HashMap<>();
+        environment.put("DEBEZIUM_VAULT_NAMES", "ecommerce");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_ADDRESS", address);
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_PATH", "db/ecommerce/creds/pipeline");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_METHOD", "token");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_TOKEN", "abc$${x}");
+
+        Map<String, String> properties = Map.of("debezium.source.database.password", "${vault::ecommerce/password}");
+        for (SmallRyeConfig config : configurations(environment, properties)) {
+            assertThat(config.getValue("debezium.source.database.password", String.class)).isEqualTo("db-secret");
+        }
+    }
+
+    /**
+     * A name that cannot be expanded must stop the start-up. If it were dropped, the server would
+     * start with fewer vaults than the configuration names.
+     */
+    @Test
+    public void shouldRefuseAVaultNameThatCannotBeExpanded() {
+        Map<String, String> environment = new HashMap<>();
+        environment.put("DEBEZIUM_VAULT_NAMES", "ecommerce,${EXTRA_VAULT}");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_ADDRESS", address);
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_PATH", "db/ecommerce/creds/pipeline");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_METHOD", "token");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_TOKEN", CLIENT_TOKEN);
+
+        Map<String, String> properties = Map.of("debezium.source.database.password", "${vault::ecommerce/password}");
+
+        assertThatThrownBy(() -> config(environment, properties).getValue("debezium.source.database.password", String.class))
+                .hasStackTraceContaining("Cannot expand the configuration property debezium.vault.names");
+        assertThatThrownBy(() -> configWithFactory(environment, properties).getValue("debezium.source.database.password", String.class))
+                .hasStackTraceContaining("Cannot expand the configuration property debezium.vault.names");
+    }
+
+    @Test
+    public void shouldUseTheConfiguredRequestTimeout() {
+        Map<String, String> environment = new HashMap<>();
+        environment.put("DEBEZIUM_VAULT_NAMES", "ecommerce");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_ADDRESS", address);
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_PATH", "slow");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_METHOD", "token");
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_AUTH_TOKEN", CLIENT_TOKEN);
+        environment.put("DEBEZIUM_VAULT_ECOMMERCE_REQUEST_TIMEOUT", "1");
+
+        SmallRyeConfig config = config(environment, Map.of(
+                "debezium.source.database.password", "${vault::ecommerce/password}"));
+
+        long started = System.nanoTime();
+        assertThatThrownBy(() -> config.getValue("debezium.source.database.password", String.class))
+                .hasStackTraceContaining("no complete answer");
+        assertThat(System.nanoTime() - started).isLessThan(Duration.ofSeconds(5).toNanos());
+    }
+
+    private static List<SmallRyeConfig> configurations(Map<String, String> environment, Map<String, String> properties) {
+        return List.of(config(environment, properties), configWithFactory(environment, properties));
+    }
+
+    private static SmallRyeConfig configWithFactory(Map<String, String> environment, Map<String, String> properties) {
+        return new SmallRyeConfigBuilder()
+                .addDefaultInterceptors()
+                .withSecretKeyHandlerFactories(new VaultSecretKeysHandlerFactory())
+                .withSources(new EnvConfigSource(environment, 300))
+                .withSources(new PropertiesConfigSource(properties, "test", 250))
+                .build();
+    }
+
     private static SmallRyeConfig config(Map<String, String> environment, Map<String, String> properties) {
         return new SmallRyeConfigBuilder()
                 .addDefaultInterceptors()
@@ -144,7 +253,7 @@ public class VaultEnvironmentConfigurationTest {
     }
 
     private static boolean authorized(HttpExchange exchange) {
-        return CLIENT_TOKEN.equals(exchange.getRequestHeaders().getFirst("X-Vault-Token"));
+        return expectedToken.get().equals(exchange.getRequestHeaders().getFirst("X-Vault-Token"));
     }
 
     private static void respond(HttpExchange exchange, int status, String body) throws IOException {

@@ -51,7 +51,7 @@ public class VaultSecretKeysHandlerFactoryTest {
      * a slash cannot be told from the key in a reference.
      */
     @ParameterizedTest
-    @ValueSource(strings = { "prod.db", "prod_db", "Prod", "-prod", "prod-", "prod/db", "prod db", "${x}" })
+    @ValueSource(strings = { "prod.db", "prod_db", "Prod", "-prod", "prod-", "prod/db", "prod db" })
     public void shouldRefuseANameThatIsNotLowerCaseLettersDigitsAndDashes(String name) {
         assertThatThrownBy(() -> factory.getSecretKeysHandler(context(Map.of(
                 "debezium.vault.names", "a," + name,
@@ -61,6 +61,14 @@ public class VaultSecretKeysHandlerFactoryTest {
                 .isInstanceOf(VaultException.class)
                 .hasMessageContaining("'" + name + "'")
                 .hasMessageContaining("debezium.vault.names");
+    }
+
+    @Test
+    public void shouldRefuseAnUnresolvableVaultNameExpression() {
+        assertThatThrownBy(() -> factory.getSecretKeysHandler(context(Map.of(
+                "debezium.vault.names", "${x}"))))
+                .isInstanceOf(VaultException.class)
+                .hasMessageContaining("Cannot expand the configuration property debezium.vault.names");
     }
 
     @ParameterizedTest
@@ -199,6 +207,21 @@ public class VaultSecretKeysHandlerFactoryTest {
                 "debezium.vault.a.auth-token-path", "/run/secrets/openbao-token"))))
                 .isInstanceOf(VaultException.class)
                 .hasMessageContaining("exactly one of");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "0", "-1", "abc", "9223372036854775807" })
+    public void shouldRefuseAnInvalidRequestTimeout(String timeout) {
+        assertThatThrownBy(() -> factory.getSecretKeysHandler(context(Map.of(
+                "debezium.vault.names", "a",
+                "debezium.vault.a.address", "http://unreachable.invalid:1",
+                "debezium.vault.a.path", "a/path",
+                "debezium.vault.a.auth-method", "token",
+                "debezium.vault.a.auth-token", "s.token",
+                "debezium.vault.a.request-timeout", timeout))))
+                .isInstanceOf(VaultException.class)
+                .hasMessageContaining("debezium.vault.a.request-timeout")
+                .hasMessageContaining("between 1 and 3600");
     }
 
     @Test

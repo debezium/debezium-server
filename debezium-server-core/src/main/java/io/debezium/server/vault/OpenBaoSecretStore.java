@@ -90,8 +90,7 @@ public class OpenBaoSecretStore implements SecretStore {
     }
 
     /**
-     * The same store with another time limit for a call. For tests, which cannot wait for the
-     * real one.
+     * The same store with another time limit for a call, configured per vault.
      */
     OpenBaoSecretStore withRequestTimeout(Duration requestTimeout) {
         return new OpenBaoSecretStore(address, authentication, requestTimeout);

@@ -6,9 +6,12 @@
 package io.debezium.server.vault;
 
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.regex.Pattern;
 
@@ -16,7 +19,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import io.smallrye.config.ConfigSourceContext;
+import io.smallrye.config.ConfigSourceInterceptorContext;
 import io.smallrye.config.ConfigValue;
+import io.smallrye.config.ExpressionConfigSourceInterceptor;
 import io.smallrye.config.SecretKeysHandler;
 import io.smallrye.config.SecretKeysHandlerFactory;
 
@@ -47,6 +52,7 @@ import io.smallrye.config.SecretKeysHandlerFactory;
  * debezium.vault.ecommerce.auth-method=kubernetes
  * debezium.vault.ecommerce.auth-role=pipeline
  * debezium.vault.ecommerce.auth-token-path=/debezium/external/openbao-token/token
+ * debezium.vault.ecommerce.request-timeout=30
  * debezium.source.database.user=${vault::ecommerce/username}
  * debezium.source.database.password=${vault::ecommerce/password}
  * </pre>
@@ -73,9 +79,12 @@ public class VaultSecretKeysHandlerFactory implements SecretKeysHandlerFactory {
     private static final String AUTH_ROLE = "auth-role";
     private static final String AUTH_TOKEN = "auth-token";
     private static final String AUTH_TOKEN_PATH = "auth-token-path";
+    private static final String REQUEST_TIMEOUT = "request-timeout";
+    private static final long MAX_REQUEST_TIMEOUT_SECONDS = 3600;
 
     private static final String METHOD_KUBERNETES = "kubernetes";
     private static final String METHOD_TOKEN = "token";
+    private static final ExpressionConfigSourceInterceptor EXPRESSION = new ExpressionConfigSourceInterceptor();
 
     /**
      * Lower-case letters, digits and dashes, starting and ending with a letter or a digit, like a
@@ -125,7 +134,7 @@ public class VaultSecretKeysHandlerFactory implements SecretKeysHandlerFactory {
      */
     private static Set<String> vaultNames(ConfigSourceContext context) {
         Set<String> names = new LinkedHashSet<>();
-        ConfigValue declared = context.getValue(NAMES);
+        ConfigValue declared = expandedValue(context, NAMES);
 
         if (declared != null && declared.getValue() != null) {
             for (String name : declared.getValue().split(",")) {
@@ -164,7 +173,7 @@ public class VaultSecretKeysHandlerFactory implements SecretKeysHandlerFactory {
         String mount = optional(context, name, AUTH_MOUNT, DEFAULT_AUTH_MOUNT);
         String tokenPath = optional(context, name, AUTH_TOKEN_PATH, DEFAULT_TOKEN_PATH);
 
-        return OpenBaoSecretStore.withKubernetesAuth(address, mount, role, Path.of(tokenPath));
+        return withRequestTimeout(context, name, OpenBaoSecretStore.withKubernetesAuth(address, mount, role, Path.of(tokenPath)));
     }
 
     /**
@@ -182,9 +191,30 @@ public class VaultSecretKeysHandlerFactory implements SecretKeysHandlerFactory {
                     + PREFIX + name + "." + AUTH_TOKEN_PATH + " and " + PREFIX + name + "." + AUTH_TOKEN + ".");
         }
 
-        return hasToken
+        OpenBaoSecretStore store = hasToken
                 ? OpenBaoSecretStore.withTokenAuth(address, token)
                 : OpenBaoSecretStore.withTokenAuth(address, Path.of(tokenPath));
+        return withRequestTimeout(context, name, store);
+    }
+
+    private static SecretStore withRequestTimeout(ConfigSourceContext context, String name, OpenBaoSecretStore store) {
+        String configured = value(context, name, REQUEST_TIMEOUT);
+        if (configured == null || configured.isBlank()) {
+            return store;
+        }
+
+        try {
+            long seconds = Long.parseLong(configured);
+            if (seconds <= 0 || seconds > MAX_REQUEST_TIMEOUT_SECONDS) {
+                throw new VaultException("Vault '" + name + "' has an invalid " + PREFIX + name + "." + REQUEST_TIMEOUT
+                        + " '" + configured + "'. Use a number of seconds between 1 and " + MAX_REQUEST_TIMEOUT_SECONDS + ".");
+            }
+            return store.withRequestTimeout(Duration.ofSeconds(seconds));
+        }
+        catch (NumberFormatException e) {
+            throw new VaultException("Vault '" + name + "' has an invalid " + PREFIX + name + "." + REQUEST_TIMEOUT
+                    + " '" + configured + "'. Use a number of seconds between 1 and " + MAX_REQUEST_TIMEOUT_SECONDS + ".", e);
+        }
     }
 
     private static String required(ConfigSourceContext context, String vault, String key) {
@@ -204,8 +234,43 @@ public class VaultSecretKeysHandlerFactory implements SecretKeysHandlerFactory {
     }
 
     private static String value(ConfigSourceContext context, String vault, String key) {
-        ConfigValue configValue = context.getValue(PREFIX + vault + "." + key);
+        ConfigValue configValue = expandedValue(context, PREFIX + vault + "." + key);
         return configValue == null ? null : configValue.getValue();
+    }
+
+    private static ConfigValue expandedValue(ConfigSourceContext context, String name) {
+        ConfigValue original = context.getValue(name);
+        requireNoExpansionProblems(original, name);
+
+        // Quarkus may already have expanded the value. Raw and expanded values differ in that case.
+        if (original == null || original.getRawValue() != null && !Objects.equals(original.getRawValue(), original.getValue())) {
+            return original;
+        }
+
+        ConfigValue expanded = EXPRESSION.getValue(new ConfigSourceInterceptorContext() {
+            @Override
+            public ConfigValue proceed(String name) {
+                return context.getValue(name);
+            }
+
+            @Override
+            public ConfigValue restart(String name) {
+                return context.getValue(name);
+            }
+
+            @Override
+            public Iterator<String> iterateNames() {
+                return context.iterateNames();
+            }
+        }, name);
+        requireNoExpansionProblems(expanded, name);
+        return expanded;
+    }
+
+    private static void requireNoExpansionProblems(ConfigValue value, String name) {
+        if (value != null && value.hasProblems()) {
+            throw new VaultException("Cannot expand the configuration property " + name + ". Check the property expressions it uses.");
+        }
     }
 
     @Override
