@@ -155,6 +155,20 @@ class ZerobusExactlyOnceDeliveryTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
+    void skipsAReplayedTombstoneByThePositionOfItsDelete() throws Exception {
+        final TestConsumer first = consumer("envelope", "json");
+        first.handle(events(create(0), delete(1), tombstone(1)));
+        first.close();
+
+        // The source sends the delete and its tombstone again after a restart; the tombstone has no source.sequence.
+        final TestConsumer second = consumer("envelope", "json");
+        second.handle(events(delete(1), tombstone(1), create(2)));
+
+        assertThat(table().committedOperations()).containsExactly("0:create", "1:delete", "1:tombstone", "2:create");
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3266")
     void writesProtobufEnvelopesExactlyOnce() throws Exception {
         final TestConsumer first = consumer("envelope", "protobuf");
         first.handle(events(create(0), create(1)));
@@ -352,13 +366,24 @@ class ZerobusExactlyOnceDeliveryTest {
 
     @Test
     @FixFor("debezium/dbz#3266")
-    void requiresTheEventPositionsOfTheSource() {
-        assertThatThrownBy(() -> ZerobusChangeConsumer.requireEventPositions(config(Map.of())))
+    void requiresAFlatteningTransformationToKeepThePositionOfTheEvents() {
+        final Map<String, String> unwrap = Map.of("debezium.transforms", "unwrap,route",
+                "debezium.transforms.unwrap.type", "io.debezium.transforms.ExtractNewRecordState",
+                "debezium.transforms.route.type", "org.apache.kafka.connect.transforms.RegexRouter");
+        assertThatThrownBy(() -> ZerobusEventPositions.fromConfig(config(unwrap)))
                 .isInstanceOf(DebeziumException.class)
-                .hasMessageContaining("debezium.source.event.position.enabled=true");
-        assertThatThrownBy(() -> ZerobusChangeConsumer.requireEventPositions(config(Map.of("debezium.source.event.position.enabled", "false"))))
-                .isInstanceOf(DebeziumException.class);
-        ZerobusChangeConsumer.requireEventPositions(config(Map.of("debezium.source.event.position.enabled", "true")));
+                .hasMessageContaining("debezium.transforms.unwrap.add.headers");
+        final Map<String, String> withoutSequence = new HashMap<>(unwrap);
+        withoutSequence.put("debezium.transforms.unwrap.add.headers", "op");
+        assertThatThrownBy(() -> ZerobusEventPositions.fromConfig(config(withoutSequence))).isInstanceOf(DebeziumException.class);
+
+        final Map<String, String> withHeaders = new HashMap<>(unwrap);
+        withHeaders.put("debezium.transforms.unwrap.add.headers", "op, source.sequence");
+        ZerobusEventPositions.fromConfig(config(withHeaders));
+        final Map<String, String> withFields = new HashMap<>(unwrap);
+        withFields.put("debezium.transforms.unwrap.add.fields", "op,source.sequence,source.ts_ms");
+        ZerobusEventPositions.fromConfig(config(withFields));
+        ZerobusEventPositions.fromConfig(config(Map.of()));
     }
 
     @Test
@@ -539,6 +564,7 @@ class ZerobusExactlyOnceDeliveryTest {
                 .build();
         set(consumer, "config", new ZerobusChangeConsumerConfig(config));
         consumer.resumeRetryIntervalMs = 1;
+        consumer.eventPositions = ZerobusEventPositions.fromConfig(config(Map.of()));
         consumer.configureEnvelopePath();
         return consumer;
     }
@@ -569,7 +595,7 @@ class ZerobusExactlyOnceDeliveryTest {
         final BatchEvent[] events = new BatchEvent[indexes.length];
         for (int i = 0; i < indexes.length; i++) {
             events[i] = event(indexes[i], "{\"id\":" + indexes[i] + "}", transactionOffset(indexes[i]),
-                    "1|server=inventory|olr1:scn=2995535;idx=" + indexes[i]);
+                    "c [\"2995535\",\"" + indexes[i] + "\"]");
         }
         return events;
     }
@@ -586,7 +612,7 @@ class ZerobusExactlyOnceDeliveryTest {
             for (long id = start; id < Math.min(start + 10, to); id++) {
                 final SourceRecord record = new SourceRecord(partition, offset(id), "inventory.customers", null, null, null, null,
                         "{\"id\":" + id + "}");
-                records.add(event(record, null, "{\"id\":" + id + "}", "1|server=" + partition.get("server") + "|test1:lsn=" + id));
+                records.add(event(record, null, "{\"id\":" + id + "}", position(id)));
             }
             batches.add(events(records.toArray(new BatchEvent[0])));
         }
@@ -623,24 +649,26 @@ class ZerobusExactlyOnceDeliveryTest {
         return Map.of("lsn", id);
     }
 
+    /** The position of the create of {@code id}: its operation and its {@code source.sequence}. */
     private static String position(long id) {
-        return "1|server=inventory|test1:lsn=" + id;
+        return "c [\"" + id + "\"]";
     }
 
     private static String key(long id) {
-        return ZerobusHandledRecords.sha256Hex(position(id));
+        return ZerobusHandledRecords.sha256Hex(ZerobusHandledRecords.partitionId(PARTITION) + " " + position(id));
     }
 
     private static BatchEvent create(long id) {
-        return event(id, "{\"op\":\"c\",\"before\":null,\"after\":{\"id\":" + id + "}}", offset(id), position(id) + "#1");
+        return event(id, "{\"op\":\"c\",\"before\":null,\"after\":{\"id\":" + id + "}}", offset(id), position(id));
     }
 
     private static BatchEvent delete(long id) {
-        return event(id, "{\"op\":\"d\",\"before\":{\"id\":" + id + "},\"after\":null}", offset(id), position(id) + "#1");
+        return event(id, "{\"op\":\"d\",\"before\":{\"id\":" + id + "},\"after\":null}", offset(id), "d [\"" + id + "\"]");
     }
 
+    /** A tombstone has no position of its own: the sink gives it the one of the delete before it. */
     private static BatchEvent tombstone(long id) {
-        return event(id, null, offset(id), position(id) + "#2");
+        return event(id, null, offset(id), null);
     }
 
     /** A change event whose value is a {@link Struct} with an {@code op} field, as the connectors send them. */
@@ -657,7 +685,15 @@ class ZerobusExactlyOnceDeliveryTest {
         return event(record, key, value, position);
     }
 
+    /**
+     * An event whose position, when it has one, is in the {@code __op} and {@code __source_sequence} headers, as
+     * {@code ExtractNewRecordState} adds them with {@code add.headers=op,source.sequence}.
+     */
     private static BatchEvent event(SourceRecord record, Object key, Object value, String position) {
+        if (position != null) {
+            final int space = position.indexOf(' ');
+            record.headers().addString("__op", position.substring(0, space)).addString("__source_sequence", position.substring(space + 1));
+        }
         return new BatchEvent() {
             @Override
             public Object key() {
@@ -682,11 +718,6 @@ class ZerobusExactlyOnceDeliveryTest {
             @Override
             public String destination() {
                 return "inventory.customers";
-            }
-
-            @Override
-            public Optional<String> eventPosition() {
-                return Optional.ofNullable(position);
             }
 
             @Override

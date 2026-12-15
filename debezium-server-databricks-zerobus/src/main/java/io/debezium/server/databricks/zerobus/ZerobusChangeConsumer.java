@@ -39,7 +39,6 @@ import com.databricks.zerobus.ZerobusSdk;
 import io.debezium.DebeziumException;
 import io.debezium.Module;
 import io.debezium.config.Field;
-import io.debezium.connector.common.DebeziumHeaders;
 import io.debezium.engine.DebeziumEngine.CommittedOffsets;
 import io.debezium.metadata.ComponentMetadata;
 import io.debezium.metadata.ComponentMetadataFactory;
@@ -71,8 +70,8 @@ import io.debezium.server.databricks.zerobus.metrics.ZerobusSinkMetrics;
  * table, and keeps a small state log per table in {@code exactly.once.state.dir} (see
  * {@link ZerobusExactlyOnceState}). When a stream is resumed after a restart, the server returns the last
  * offset it committed, and the sink skips the replayed records that already landed in the table. It recognizes
- * them by their event position ({@link BatchEvent#eventPosition()}), so it requires
- * {@code debezium.source.event.position.enabled=true}.
+ * them by their position in the source, the {@code op} and {@code source.sequence} values of the change event (see
+ * {@link ZerobusEventPositions}).
  */
 @Named("zerobus")
 @Dependent
@@ -128,9 +127,13 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
     // The records without an event position that were not read by a snapshot, since the last warning about them.
     private long withoutPositionSinceReport;
     private long lastWithoutPositionReportMillis = Long.MIN_VALUE;
+    // How to read the position of the change events, with the transformations of the configuration.
+    ZerobusEventPositions eventPositions;
+    // Per source partition: the source offset and the position of the last record that had a value, which a tombstone
+    // that follows its delete takes.
+    private final Map<String, LastPosition> lastPositions = new ConcurrentHashMap<>();
 
     private static final String OFFSET_FLUSH_INTERVAL_MS_PROP = "debezium.source.offset.flush.interval.ms";
-    static final String EVENT_POSITION_ENABLED_PROP = "debezium.source.event.position.enabled";
     private static final long DEFAULT_OFFSET_FLUSH_INTERVAL_MS = 60_000L;
     private static final long DROPPED_UNCOMMITTED_REPORT_INTERVAL_MS = 60_000L;
     private static final long WITHOUT_POSITION_REPORT_INTERVAL_MS = 60_000L;
@@ -164,7 +167,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
             this.sdk = new ZerobusSdk(config.getEndpoint(), config.getWorkspaceUrl());
         }
         if (config.isExactlyOnce()) {
-            requireEventPositions(mpConfig);
+            eventPositions = ZerobusEventPositions.fromConfig(mpConfig);
             offsetFlushIntervalMs = mpConfig.getOptionalValue(OFFSET_FLUSH_INTERVAL_MS_PROP, Long.class).orElse(DEFAULT_OFFSET_FLUSH_INTERVAL_MS);
             offsetCommits.register(offsetsCommittedListener);
             LOGGER.info("Zerobus exactly-once delivery is enabled: the sink writes through persistent streams and keeps its state in '{}'. "
@@ -195,17 +198,6 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
                 : config;
         return Optional.of(capabilityConfig.getPayloadMode() == ZerobusChangeConsumerConfig.PayloadMode.ENVELOPE
                 && ZerobusChangeConsumerConfig.TOMBSTONE_EVENT.equals(capabilityConfig.getTombstoneHandlingMode()));
-    }
-
-    /**
-     * Fails unless the source adds the event position to its streaming events: without it, exactly-once delivery could not
-     * recognize a single replayed record, and would silently write every record at least once.
-     */
-    static void requireEventPositions(Config mpConfig) {
-        if (!mpConfig.getOptionalValue(EVENT_POSITION_ENABLED_PROP, Boolean.class).orElse(false)) {
-            throw new DebeziumException("'delivery.guarantee=exactly-once' requires '" + EVENT_POSITION_ENABLED_PROP + "=true': the sink "
-                    + "recognizes the records that the source sends again after a restart by their event position");
-        }
     }
 
     @PreDestroy
@@ -437,7 +429,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      * Writes an envelope batch, JSON or Protobuf, through persistent streams, so that every record lands
      * in its table exactly once. See {@link #writeExactlyOnce}.
      * <p>
-     * A delete and the tombstone that follows it have event positions of their own, which the connector numbers.
+     * A tombstone has no position of its own: it takes the one of the delete that it follows, see {@link #position}.
      */
     private <P> void handleEnvelopeExactlyOnce(ZerobusEnvelopeSerializer<P> serializer, CapturingEvents<BatchEvent> events) {
         final List<ReentrantLock> locks = lockTables(events);
@@ -816,9 +808,11 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
 
     /**
      * Handles a record of an exactly-once batch in {@link ZerobusHandledRecords}, and tells the key of its event position:
-     * the hex SHA-256 of {@link BatchEvent#eventPosition()}. The key is {@code null} for a record without a position, which
-     * is delivered at least once: the records that a snapshot reads, the records of a connector that does not tell
-     * positions, and the records whose position header a transformation removed.
+     * the hex SHA-256 of its source partition and of the position that {@link ZerobusEventPositions} reads. A tombstone has no {@code source}, so it
+     * takes the position of the delete that it follows, the record before it with the same source partition and offset. The
+     * key is {@code null} for a record without a position, which is delivered at least once: the records that a snapshot
+     * reads, the records of a connector that does not fill {@code source.sequence}, and the records of a transformation
+     * that removes it.
      */
     private Position position(ZerobusHandledRecords.Batch batch, BatchEvent record) {
         final org.apache.kafka.connect.source.SourceRecord source = record.record();
@@ -827,8 +821,27 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
         }
         final String partition = ZerobusHandledRecords.partitionId(source.sourcePartition());
         final long sequence = batch.handled(partition, source.sourceOffset());
-        final Optional<String> eventPosition = record.eventPosition();
-        return new Position(eventPosition.map(ZerobusHandledRecords::sha256Hex).orElse(null), partition, sequence);
+        final String eventPosition;
+        if (source.value() == null) {
+            final LastPosition last = lastPositions.get(partition);
+            eventPosition = last != null && last.position() != null && last.offset().equals(source.sourceOffset())
+                    ? "tombstone after " + last.position()
+                    : null;
+        }
+        else {
+            eventPosition = eventPositions.of(source).orElse(null);
+            lastPositions.put(partition, new LastPosition(source.sourceOffset(), eventPosition));
+        }
+        // The position identifies the event within its source partition only, and the state of a table has the records of
+        // every partition.
+        return new Position(eventPosition == null ? null : ZerobusHandledRecords.sha256Hex(partition + " " + eventPosition), partition,
+                sequence);
+    }
+
+    /**
+     * The source offset and the position of the last record of a source partition that had a value.
+     */
+    private record LastPosition(Map<String, ?> offset, String position) {
     }
 
     /**
@@ -836,7 +849,7 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
      * once per {@link #WITHOUT_POSITION_REPORT_INTERVAL_MS}.
      */
     private void countIfWithoutPosition(Position position, BatchEvent record) {
-        if (position.key() == null && !"r".equals(operationOf(record))) {
+        if (position.key() == null && !"r".equals(operationOf(record)) && (record.record() == null || record.record().value() != null)) {
             countWithoutPosition();
         }
     }
@@ -849,9 +862,10 @@ public class ZerobusChangeConsumer extends BaseChangeConsumer
             return;
         }
         LOGGER.warn("{} change events had no event position, so the sink delivers them at least once: after a restart, it can write "
-                + "them again. Check that the connector supports event positions, and that no transformation removes the '{}' header. "
-                + "Events that a snapshot reads have no position; they are not counted when their operation is 'r'",
-                withoutPositionSinceReport, DebeziumHeaders.DEBEZIUM_EVENT_POSITION_HEADER);
+                + "them again. Check that the connector fills 'source.sequence', and that no transformation removes the 'op' and "
+                + "'source.sequence' values of the events. Events that a snapshot reads have no position; they are not counted when "
+                + "their operation is 'r'",
+                withoutPositionSinceReport);
         withoutPositionSinceReport = 0;
         lastWithoutPositionReportMillis = nowMillis;
     }
