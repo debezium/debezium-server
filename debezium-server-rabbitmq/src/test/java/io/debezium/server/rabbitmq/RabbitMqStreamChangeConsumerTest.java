@@ -5,6 +5,7 @@
  */
 package io.debezium.server.rabbitmq;
 
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.mock;
@@ -118,7 +119,7 @@ class RabbitMqStreamChangeConsumerTest {
                 .headers(Map.of())
                 .build();
 
-        verify(channelMock).basicPublish(topicName, topicName, expectedProperties, payload.getBytes());
+        verify(channelMock).basicPublish(topicName, topicName, false, expectedProperties, payload.getBytes());
         verify(channelMock).waitForConfirmsOrDie(ACK_TIMEOUT);
     }
 
@@ -170,8 +171,16 @@ class RabbitMqStreamChangeConsumerTest {
                 .headers(Map.of())
                 .build();
 
-        verify(channelMock).basicPublish(topicName, topicName, expectedProperties, payload.getBytes());
+        verify(channelMock).basicPublish(topicName, topicName, false, expectedProperties, payload.getBytes());
         verify(channelMock).waitForConfirmsOrDie(ACK_TIMEOUT);
+    }
+
+    @Test
+    @FixFor("debezium/dbz#3122")
+    void testMandatoryResolvedFromConfigKey() {
+        RabbitMqStreamChangeConsumerConfig config = new RabbitMqStreamChangeConsumerConfig(Configuration.from(Map.of("mandatory", "true")));
+
+        assertTrue(config.isMandatory());
     }
 
     @ParameterizedTest
@@ -200,7 +209,7 @@ class RabbitMqStreamChangeConsumerTest {
                 .headers(Map.of())
                 .build();
 
-        verify(channelMock).basicPublish(topicName, expectedRoutingKey, expectedProperties, payload.getBytes());
+        verify(channelMock).basicPublish(topicName, expectedRoutingKey, false, expectedProperties, payload.getBytes());
         verify(channelMock).waitForConfirmsOrDie(ACK_TIMEOUT);
     }
 
@@ -231,7 +240,7 @@ class RabbitMqStreamChangeConsumerTest {
                 .headers(Map.of())
                 .build();
 
-        verify(channelMock).basicPublish(topicName, expectedRoutingKey, expectedProperties, payload.getBytes());
+        verify(channelMock).basicPublish(topicName, expectedRoutingKey, false, expectedProperties, payload.getBytes());
         verify(channelMock).waitForConfirmsOrDie(ACK_TIMEOUT);
     }
 
