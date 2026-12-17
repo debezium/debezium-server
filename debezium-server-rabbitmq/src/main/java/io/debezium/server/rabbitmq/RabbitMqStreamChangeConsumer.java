@@ -28,6 +28,7 @@ import com.rabbitmq.client.Channel;
 import com.rabbitmq.client.Connection;
 import com.rabbitmq.client.ConnectionFactory;
 import com.rabbitmq.client.ConnectionFactoryConfigurator;
+import com.rabbitmq.client.Return;
 
 import io.debezium.DebeziumException;
 import io.debezium.Module;
@@ -83,6 +84,14 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
 
     Channel channel;
 
+    /**
+     * The first message the broker returned as unroutable during the current batch.
+     * Written by the return listener on the connection thread and read by {@link #handle}.
+     * The broker sends a return before the confirm of the same message,
+     * so this is set by the time {@link Channel#waitForConfirmsOrDie(long)} returns.
+     */
+    private volatile Return unroutableMessage;
+
     @PostConstruct
     void connect() {
         final Config mpConfig = ConfigProvider.getConfig();
@@ -105,8 +114,7 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
 
         try {
             connection = factory.newConnection();
-            channel = connection.createChannel();
-            channel.confirmSelect();
+            channel = createChannel(connection);
 
             if (!isTopicRoutingKeySource() && config.isAutoCreateRoutingKey()) {
                 final var routingKeyName = config.getRoutingKey();
@@ -117,6 +125,20 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
         catch (IOException | TimeoutException e) {
             throw new DebeziumException(e);
         }
+    }
+
+    @VisibleForTesting
+    Channel createChannel(Connection connection) throws IOException {
+        final Channel newChannel = connection.createChannel();
+        newChannel.confirmSelect();
+        if (config.isMandatory()) {
+            newChannel.addReturnListener(returned -> {
+                if (unroutableMessage == null) {
+                    unroutableMessage = returned;
+                }
+            });
+        }
+        return newChannel;
     }
 
     @PreDestroy
@@ -139,6 +161,8 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
 
     @Override
     public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
+        unroutableMessage = null;
+
         for (BatchEvent record : events.records()) {
             LOGGER.trace("Received event '{}'", record);
 
@@ -154,7 +178,7 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
                 }
 
                 final Object value = (record.value() != null) ? record.value() : config.getNullValue();
-                channel.basicPublish(exchangeName, routingKeyName,
+                channel.basicPublish(exchangeName, routingKeyName, config.isMandatory(),
                         new AMQP.BasicProperties.Builder()
                                 .deliveryMode(config.getDeliveryMode())
                                 .headers(convertRabbitMqHeaders(record))
@@ -171,6 +195,15 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
         }
         catch (IOException | TimeoutException e) {
             throw new DebeziumException(e);
+        }
+
+        final Return returned = unroutableMessage;
+        if (returned != null) {
+            throw new DebeziumException(String.format(
+                    "RabbitMQ could not route a message in the batch, so the batch was not committed. "
+                            + "Exchange '%s', routing key '%s', reply %d %s. "
+                            + "Check that a queue is bound to the exchange with this routing key.",
+                    returned.getExchange(), returned.getRoutingKey(), returned.getReplyCode(), returned.getReplyText()));
         }
 
         LOGGER.trace("Marking {} records as processed.", events.records().size());
@@ -236,6 +269,7 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
                 RabbitMqStreamChangeConsumerConfig.ROUTING_KEY_FROM_TOPIC_NAME,
                 RabbitMqStreamChangeConsumerConfig.DELIVERY_MODE,
                 RabbitMqStreamChangeConsumerConfig.ACK_TIMEOUT,
+                RabbitMqStreamChangeConsumerConfig.MANDATORY,
                 RabbitMqStreamChangeConsumerConfig.NULL_VALUE);
     }
 
