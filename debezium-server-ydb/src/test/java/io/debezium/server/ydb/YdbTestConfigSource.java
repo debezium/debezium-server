@@ -21,7 +21,6 @@ public class YdbTestConfigSource extends TestConfigSource {
     public static final String DESTINATION_CUSTOMERS = "testc.inventory.customers";
     public static final String DESTINATION_PRODUCTS = "testc.inventory.products";
 
-    public static final String JDBC_URL = "jdbc:ydb:grpc://localhost:2136/local";
     public static final String OFFSET_TABLE = "`debezium_offset_storage`";
 
     private static final String OFFSET_DDL = "CREATE TABLE `debezium_offset_storage` ("
@@ -49,7 +48,6 @@ public class YdbTestConfigSource extends TestConfigSource {
         Map<String, String> ydbTest = new HashMap<>();
 
         ydbTest.put("debezium.sink.type", "ydb");
-        ydbTest.put("debezium.sink.ydb.endpoint", YdbTestResourceLifecycleManager.ENDPOINT);
         ydbTest.put("debezium.sink.ydb.database", YdbTestResourceLifecycleManager.DATABASE);
         ydbTest.put("debezium.sink.ydb.connector.name", "debezium-it");
         ydbTest.put("debezium.sink.ydb.instance.id", "it-instance");
@@ -62,16 +60,15 @@ public class YdbTestConfigSource extends TestConfigSource {
         ydbTest.put("debezium.format.value", "json");
         ydbTest.put("debezium.format.key", "json");
 
-        putJdbcOffsetStorage(ydbTest, JDBC_URL,
+        putJdbcOffsetStorage(ydbTest,
                 YdbTestResourceLifecycleManager.JDBC_USER,
                 YdbTestResourceLifecycleManager.JDBC_PASSWORD);
 
         return ydbTest;
     }
 
-    static void putJdbcOffsetStorage(Map<String, String> cfg, String jdbcUrl, String user, String password) {
+    static void putJdbcOffsetStorage(Map<String, String> cfg, String user, String password) {
         cfg.put("debezium.source.offset.storage", "io.debezium.storage.jdbc.offset.JdbcOffsetBackingStore");
-        cfg.put("debezium.source.offset.storage.jdbc.connection.url", jdbcUrl);
         cfg.put("debezium.source.offset.storage.jdbc.connection.user", user);
         cfg.put("debezium.source.offset.storage.jdbc.connection.password", password);
         cfg.put("debezium.source.offset.storage.jdbc.table.name", "debezium_offset_storage");

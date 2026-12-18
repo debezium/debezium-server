@@ -13,8 +13,8 @@ import jakarta.enterprise.event.Observes;
 
 import org.awaitility.Awaitility;
 
-import io.debezium.server.events.ConnectorCompletedEvent;
-import io.debezium.server.events.ConnectorStartedEvent;
+import io.debezium.runtime.events.ConnectorStartedEvent;
+import io.debezium.runtime.events.DebeziumCompletionEvent;
 import io.debezium.util.Testing;
 
 public abstract class YdbITBase {
@@ -23,9 +23,9 @@ public abstract class YdbITBase {
         Testing.Print.enable();
     }
 
-    void connectorCompleted(@Observes ConnectorCompletedEvent event) {
+    void connectorCompleted(@Observes DebeziumCompletionEvent event) {
         if (!event.isSuccess()) {
-            throw new RuntimeException(event.getError().orElseThrow());
+            throw new RuntimeException(event.getError());
         }
     }
 
@@ -38,7 +38,7 @@ public abstract class YdbITBase {
 
     private static long offsetRowCount() throws Exception {
         return TestUtils.jdbcRowCount(
-                YdbTestConfigSource.JDBC_URL,
+                YdbTestResourceLifecycleManager.jdbcUrl(),
                 YdbTestResourceLifecycleManager.JDBC_USER,
                 YdbTestResourceLifecycleManager.JDBC_PASSWORD,
                 YdbTestConfigSource.OFFSET_TABLE);

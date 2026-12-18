@@ -31,12 +31,12 @@ import io.debezium.DebeziumException;
 import io.debezium.Module;
 import io.debezium.config.Configuration;
 import io.debezium.config.Field;
-import io.debezium.engine.ChangeEvent;
-import io.debezium.engine.DebeziumEngine;
-import io.debezium.engine.DebeziumEngine.RecordCommitter;
 import io.debezium.metadata.ComponentMetadata;
 import io.debezium.metadata.ComponentMetadataFactory;
+import io.debezium.runtime.BatchEvent;
+import io.debezium.runtime.CapturingEvents;
 import io.debezium.server.BaseChangeConsumer;
+import io.debezium.server.api.DebeziumServerConsumer;
 import io.debezium.server.api.DebeziumServerSink;
 import io.debezium.util.Strings;
 
@@ -71,7 +71,7 @@ import tech.ydb.topic.write.WriteAck;
 @Named("ydb")
 @Dependent
 public class YdbChangeConsumer extends BaseChangeConsumer
-        implements DebeziumEngine.ChangeConsumer<ChangeEvent<Object, Object>>, DebeziumServerSink {
+        implements DebeziumServerConsumer<CapturingEvents<BatchEvent>>, DebeziumServerSink {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(YdbChangeConsumer.class);
 
@@ -146,17 +146,11 @@ public class YdbChangeConsumer extends BaseChangeConsumer
     }
 
     @Override
-    public void handleBatch(List<ChangeEvent<Object, Object>> records,
-                            RecordCommitter<ChangeEvent<Object, Object>> committer)
-            throws InterruptedException {
-        if (records.isEmpty()) {
-            committer.markBatchFinished();
-            return;
-        }
-
+    public void handle(CapturingEvents<BatchEvent> events) throws InterruptedException {
+        List<BatchEvent> records = events.records();
         List<CompletableFuture<WriteAck>> acks = new ArrayList<>(records.size());
 
-        for (ChangeEvent<Object, Object> record : records) {
+        for (BatchEvent record : records) {
             if (record.value() == null) {
                 continue;
             }
@@ -177,13 +171,12 @@ public class YdbChangeConsumer extends BaseChangeConsumer
 
         waitForWriteAcks(acks);
 
-        for (ChangeEvent<Object, Object> record : records) {
-            committer.markProcessed(record);
+        for (BatchEvent record : records) {
+            record.commit();
         }
-        committer.markBatchFinished();
     }
 
-    private Message buildMessage(ChangeEvent<Object, Object> record) {
+    private Message buildMessage(BatchEvent record) {
         Message.Builder builder = Message.newBuilder().setData(getBytes(record.value()));
         if (record.key() != null) {
             builder.addMetadataItem(new MetadataItem(KEY_METADATA_ITEM, getBytes(record.key())));
@@ -198,7 +191,7 @@ public class YdbChangeConsumer extends BaseChangeConsumer
 
     @Override
     public List<ComponentMetadata> getConnectorMetadata() {
-        return List.of(componentMetadataFactory.createComponentMetadata(this, Module.version()));
+        return List.of(componentMetadataFactory.createComponentMetadata(this, null, "Delivers change events to YDB Topics.", Module.version()));
     }
 
     private String resolveTopicPath(String destination) {

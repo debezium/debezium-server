@@ -28,6 +28,8 @@ import io.debezium.util.Strings;
 import tech.ydb.auth.NopAuthProvider;
 import tech.ydb.common.transaction.TxMode;
 import tech.ydb.core.Result;
+import tech.ydb.core.Status;
+import tech.ydb.core.StatusCode;
 import tech.ydb.core.grpc.GrpcTransport;
 import tech.ydb.query.QueryClient;
 import tech.ydb.query.tools.SessionRetryContext;
@@ -218,8 +220,8 @@ public final class TestUtils {
             if (!Strings.isNullOrBlank(consumerName)) {
                 builder.addConsumer(Consumer.newBuilder().setName(consumerName).build());
             }
-            tech.ydb.core.Status status = topicClient.createTopic(topicPath, builder.build()).join();
-            if (status.isSuccess() || status.getCode() == tech.ydb.core.StatusCode.ALREADY_EXISTS) {
+            Status status = topicClient.createTopic(topicPath, builder.build()).join();
+            if (status.isSuccess() || status.getCode() == StatusCode.ALREADY_EXISTS) {
                 if (!Strings.isNullOrBlank(consumerName)) {
                     ensureConsumer(topicPath, consumerName);
                 }
@@ -232,8 +234,8 @@ public final class TestUtils {
             tech.ydb.topic.settings.AlterTopicSettings alter = tech.ydb.topic.settings.AlterTopicSettings.newBuilder()
                     .addAddConsumer(Consumer.newBuilder().setName(consumer).build())
                     .build();
-            tech.ydb.core.Status s = topicClient.alterTopic(topicPath, alter).join();
-            if (s.isSuccess() || s.toString().toLowerCase().contains("already")) {
+            Status s = topicClient.alterTopic(topicPath, alter).join();
+            if (s.isSuccess() || s.getCode() == StatusCode.ALREADY_EXISTS) {
                 return;
             }
             s.expectSuccess("alterTopic add consumer " + consumer + " on " + topicPath);
@@ -275,7 +277,7 @@ public final class TestUtils {
 
     private static GrpcTransport openTransport() {
         return GrpcTransport.forEndpoint(
-                YdbTestResourceLifecycleManager.ENDPOINT,
+                YdbTestResourceLifecycleManager.endpoint(),
                 YdbTestResourceLifecycleManager.DATABASE)
                 .withAuthProvider(NopAuthProvider.INSTANCE)
                 .build();

@@ -10,29 +10,34 @@ import java.util.Map;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.testcontainers.containers.FixedHostPortGenericContainer;
+import org.testcontainers.containers.GenericContainer;
 import org.testcontainers.containers.output.Slf4jLogConsumer;
 
 import io.debezium.server.Images;
+import io.grpc.Grpc;
+import io.grpc.InsecureChannelCredentials;
+import io.grpc.ManagedChannel;
 import io.quarkus.test.common.QuarkusTestResourceLifecycleManager;
 
 import tech.ydb.auth.NopAuthProvider;
 import tech.ydb.common.transaction.TxMode;
+import tech.ydb.core.StatusCode;
 import tech.ydb.core.grpc.GrpcTransport;
 import tech.ydb.query.QueryClient;
 import tech.ydb.query.tools.SessionRetryContext;
+import tech.ydb.test.integration.docker.GrpcProxyServer;
 
 /**
- * Single-node YDB for ITs. Fixed host port {@code localhost:2136} matches discovery hostnames
- * returned by the container.
+ * Single-node YDB with a dynamically mapped gRPC port for integration tests.
  */
 public class YdbTestResourceLifecycleManager implements QuarkusTestResourceLifecycleManager {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(YdbTestResourceLifecycleManager.class);
 
-    public static final String HOST = "localhost";
-    public static final int GRPC_PORT = 2136;
-    public static final String ENDPOINT = "grpc://" + HOST + ":" + GRPC_PORT;
+    private static final int GRPC_PORT = 2136;
+    private static GrpcProxyServer proxy;
+    private static ManagedChannel channel;
+
     public static final String DATABASE = "/local";
     public static final String JDBC_USER = "debezium";
     public static final String JDBC_PASSWORD = "dbzpass";
@@ -40,34 +45,47 @@ public class YdbTestResourceLifecycleManager implements QuarkusTestResourceLifec
     private static final Duration READY_TIMEOUT = Duration.ofMinutes(3);
     private static final long POLL_INTERVAL_MS = 5_000;
 
-    private static final FixedHostPortGenericContainer<?> container = new FixedHostPortGenericContainer<>(Images.YDB_IMAGE)
-            .withCreateContainerCmdModifier(cmd -> cmd.withHostName(HOST).withPlatform("linux/amd64"))
+    private static final GenericContainer<?> container = new GenericContainer<>(Images.YDB_IMAGE)
+            .withCreateContainerCmdModifier(cmd -> cmd.withPlatform("linux/amd64"))
             .withEnv("YDB_USE_IN_MEMORY_PDISKS", "true")
             .withEnv("YDB_DEFAULT_LOG_LEVEL", "NOTICE")
-            .withEnv("GRPC_TLS_PORT", "2135")
             .withEnv("GRPC_PORT", String.valueOf(GRPC_PORT))
-            .withEnv("MON_PORT", "8765")
-            .withFixedExposedPort(2135, 2135)
-            .withFixedExposedPort(8765, 8765)
-            .withFixedExposedPort(GRPC_PORT, GRPC_PORT)
+            .withExposedPorts(GRPC_PORT)
             .withStartupTimeout(READY_TIMEOUT);
+
+    static String endpoint() {
+        return "grpc://" + proxy.endpoint().getHostAndPort();
+    }
+
+    static String jdbcUrl() {
+        return "jdbc:ydb:" + endpoint() + DATABASE;
+    }
 
     @Override
     public Map<String, String> start() {
-        if (!container.isRunning()) {
+        try {
             container.start();
             container.followOutput(new Slf4jLogConsumer(LOGGER));
-        }
-        try {
+
+            // Local YDB advertises its internal port. Rewrite discovery responses for both SDK and JDBC clients.
+            channel = Grpc.newChannelBuilderForAddress(container.getHost(), container.getMappedPort(GRPC_PORT),
+                    InsecureChannelCredentials.create()).build();
+            proxy = new GrpcProxyServer(channel, 0);
             waitForYdbReady();
             ensureDebeziumUser();
             ensurePrecreatedTopics();
         }
         catch (InterruptedException e) {
+            stop();
             Thread.currentThread().interrupt();
             throw new RuntimeException(e);
         }
-        return Map.of();
+        catch (RuntimeException e) {
+            stop();
+            throw e;
+        }
+        return Map.of("debezium.sink.ydb.endpoint", endpoint(),
+                "debezium.source.offset.storage.jdbc.connection.url", jdbcUrl());
     }
 
     private static void ensurePrecreatedTopics() {
@@ -81,11 +99,15 @@ public class YdbTestResourceLifecycleManager implements QuarkusTestResourceLifec
 
     @Override
     public void stop() {
-        try {
-            container.stop();
+        if (proxy != null) {
+            proxy.close();
+            proxy = null;
         }
-        catch (Exception ignored) {
+        if (channel != null) {
+            channel.shutdownNow();
+            channel = null;
         }
+        container.stop();
     }
 
     public static void pause() {
@@ -123,7 +145,7 @@ public class YdbTestResourceLifecycleManager implements QuarkusTestResourceLifec
                 Thread.sleep(POLL_INTERVAL_MS);
             }
         }
-        throw new IllegalStateException("YDB did not become ready on " + ENDPOINT
+        throw new IllegalStateException("YDB did not become ready on " + endpoint()
                 + " within " + READY_TIMEOUT + " (last error: " + lastError + ")", lastError);
     }
 
@@ -147,15 +169,15 @@ public class YdbTestResourceLifecycleManager implements QuarkusTestResourceLifec
         if (status.isSuccess()) {
             return;
         }
-        if (status.getCode() == tech.ydb.core.StatusCode.PRECONDITION_FAILED
-                || status.toString().toLowerCase().contains("already exists")) {
+        if (status.getCode() == StatusCode.PRECONDITION_FAILED
+                || status.getCode() == StatusCode.ALREADY_EXISTS) {
             return;
         }
         status.expectSuccess(yql);
     }
 
     private static GrpcTransport openTransport() {
-        return GrpcTransport.forEndpoint(ENDPOINT, DATABASE)
+        return GrpcTransport.forEndpoint(endpoint(), DATABASE)
                 .withAuthProvider(NopAuthProvider.INSTANCE)
                 .build();
     }
