@@ -81,6 +81,14 @@ public class RabbitMqStreamChangeConsumerConfig {
             .withImportance(ConfigDef.Importance.MEDIUM)
             .withDescription("Acknowledgment timeout in milliseconds.");
 
+    public static final Field FAIL_ON_UNROUTABLE = Field.create("failOnUnroutable")
+            .withDisplayName("Fail on unroutable")
+            .withType(ConfigDef.Type.BOOLEAN)
+            .withDefault(false)
+            .withWidth(ConfigDef.Width.SHORT)
+            .withImportance(ConfigDef.Importance.MEDIUM)
+            .withDescription("Publish with the AMQP mandatory flag and fail the batch if a message cannot be routed to any queue.");
+
     public static final Field NULL_VALUE = Field.create("null.value")
             .withDisplayName("Null Value")
             .withType(ConfigDef.Type.STRING)
@@ -99,6 +107,7 @@ public class RabbitMqStreamChangeConsumerConfig {
     private int deliveryMode;
     private int ackTimeout;
     private String nullValue;
+    private boolean failOnUnroutable;
 
     public RabbitMqStreamChangeConsumerConfig(Configuration config) {
         init(config);
@@ -114,6 +123,7 @@ public class RabbitMqStreamChangeConsumerConfig {
         deliveryMode = config.getInteger(DELIVERY_MODE, 2);
         ackTimeout = config.getInteger(ACK_TIMEOUT, 30000);
         nullValue = config.getString(NULL_VALUE);
+        failOnUnroutable = config.getBoolean(FAIL_ON_UNROUTABLE);
     }
 
     public String getExchange() {
@@ -150,5 +160,9 @@ public class RabbitMqStreamChangeConsumerConfig {
 
     public String getNullValue() {
         return nullValue;
+    }
+
+    public boolean isFailOnUnroutable() {
+        return failOnUnroutable;
     }
 }
