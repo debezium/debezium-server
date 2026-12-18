@@ -131,7 +131,7 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
     Channel createChannel(Connection connection) throws IOException {
         final Channel newChannel = connection.createChannel();
         newChannel.confirmSelect();
-        if (config.isMandatory()) {
+        if (config.isFailOnUnroutable()) {
             newChannel.addReturnListener(returned -> {
                 if (unroutableMessage == null) {
                     unroutableMessage = returned;
@@ -178,7 +178,7 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
                 }
 
                 final Object value = (record.value() != null) ? record.value() : config.getNullValue();
-                channel.basicPublish(exchangeName, routingKeyName, config.isMandatory(),
+                channel.basicPublish(exchangeName, routingKeyName, config.isFailOnUnroutable(),
                         new AMQP.BasicProperties.Builder()
                                 .deliveryMode(config.getDeliveryMode())
                                 .headers(convertRabbitMqHeaders(record))
@@ -269,7 +269,7 @@ public class RabbitMqStreamChangeConsumer extends BaseChangeConsumer implements 
                 RabbitMqStreamChangeConsumerConfig.ROUTING_KEY_FROM_TOPIC_NAME,
                 RabbitMqStreamChangeConsumerConfig.DELIVERY_MODE,
                 RabbitMqStreamChangeConsumerConfig.ACK_TIMEOUT,
-                RabbitMqStreamChangeConsumerConfig.MANDATORY,
+                RabbitMqStreamChangeConsumerConfig.FAIL_ON_UNROUTABLE,
                 RabbitMqStreamChangeConsumerConfig.NULL_VALUE);
     }
 

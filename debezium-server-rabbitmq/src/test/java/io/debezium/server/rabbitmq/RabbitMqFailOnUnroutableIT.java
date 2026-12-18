@@ -30,11 +30,11 @@ import io.debezium.runtime.BatchEvent;
 import io.debezium.runtime.CapturingEvents;
 
 /**
- * Runs {@link RabbitMqStreamChangeConsumer} against a real broker, because the mandatory check
+ * Runs {@link RabbitMqStreamChangeConsumer} against a real broker, because the unroutable check
  * relies on RabbitMQ sending {@code basic.return} before the confirm of the same message.
  */
 @EnabledIfSystemProperty(named = "debezium.sink.type", matches = "rabbitmq")
-class RabbitMqMandatoryIT {
+class RabbitMqFailOnUnroutableIT {
 
     private static final String UNBOUND_EXCHANGE = "unbound";
 
@@ -67,7 +67,7 @@ class RabbitMqMandatoryIT {
             consumer.config = new RabbitMqStreamChangeConsumerConfig(Configuration.create()
                     .with(RabbitMqStreamChangeConsumerConfig.EXCHANGE, UNBOUND_EXCHANGE)
                     .with(RabbitMqStreamChangeConsumerConfig.ROUTING_KEY, "customers")
-                    .with(RabbitMqStreamChangeConsumerConfig.MANDATORY, true)
+                    .with(RabbitMqStreamChangeConsumerConfig.FAIL_ON_UNROUTABLE, true)
                     .build());
             consumer.channel = consumer.createChannel(connection);
 
