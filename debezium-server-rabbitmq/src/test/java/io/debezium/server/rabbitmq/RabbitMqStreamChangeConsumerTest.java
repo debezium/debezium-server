@@ -177,10 +177,10 @@ class RabbitMqStreamChangeConsumerTest {
 
     @Test
     @FixFor("debezium/dbz#3122")
-    void testMandatoryResolvedFromConfigKey() {
-        RabbitMqStreamChangeConsumerConfig config = new RabbitMqStreamChangeConsumerConfig(Configuration.from(Map.of("mandatory", "true")));
+    void testFailOnUnroutableResolvedFromConfigKey() {
+        RabbitMqStreamChangeConsumerConfig config = new RabbitMqStreamChangeConsumerConfig(Configuration.from(Map.of("failOnUnroutable", "true")));
 
-        assertTrue(config.isMandatory());
+        assertTrue(config.isFailOnUnroutable());
     }
 
     @ParameterizedTest
