@@ -37,4 +37,5 @@ public class Images {
     public static final String FLUSS_ZOOKEEPER_IMAGE = "zookeeper:3.9";
     public static final String POSTGRES_IMAGE = "mirror.gcr.io/library/postgres:16-alpine";
     public static final String MYSQL_IMAGE = "container-registry.oracle.com/mysql/community-server:8.2";
+    public static final String OPENBAO_IMAGE = "quay.io/openbao/openbao:2.6.2";
 }
