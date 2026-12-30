@@ -257,6 +257,74 @@ public class ZerobusChangeConsumerConfig {
             .withDescription("Emit a periodic INFO log line summarizing the sink metrics every N processed batches. "
                     + "0 (the default) disables periodic logging; the metrics remain available over JMX regardless.");
 
+    /**
+     * The delivery guarantee of the gRPC route.
+     */
+    public enum DeliveryGuarantee implements EnumeratedValue {
+
+        /** A restart can write again the records written after the last offset commit. */
+        AT_LEAST_ONCE("at-least-once"),
+
+        /** Persistent streams and a state log per table let the sink skip the replayed records that already landed. */
+        EXACTLY_ONCE("exactly-once");
+
+        private final String value;
+
+        DeliveryGuarantee(String value) {
+            this.value = value;
+        }
+
+        /** @return the guarantee named {@code value}, ignoring case, or {@code null} if there is none */
+        public static DeliveryGuarantee parse(String value) {
+            for (DeliveryGuarantee option : DeliveryGuarantee.values()) {
+                if (option.getValue().equalsIgnoreCase(value == null ? null : value.trim())) {
+                    return option;
+                }
+            }
+            return null;
+        }
+
+        @Override
+        public String getValue() {
+            return value;
+        }
+    }
+
+    public static final Field DELIVERY_GUARANTEE = Field.create("delivery.guarantee")
+            .withDisplayName("Delivery guarantee")
+            .withEnum(DeliveryGuarantee.class, DeliveryGuarantee.AT_LEAST_ONCE)
+            .withImportance(ConfigDef.Importance.MEDIUM)
+            .withDescription("'at-least-once' (default) or 'exactly-once'. With 'exactly-once' the sink writes through "
+                    + "Zerobus persistent streams and skips the replayed records that already landed in the table. "
+                    + "Supported by both payload modes, and by both record formats of the envelope mode. Requires '"
+                    + "exactly.once.state.dir', and 'debezium.source.event.position.enabled=true'.");
+
+    public static final Field EXACTLY_ONCE_STATE_DIR = Field.create("exactly.once.state.dir")
+            .withDisplayName("Exactly-once state directory")
+            .withType(ConfigDef.Type.STRING)
+            .withImportance(ConfigDef.Importance.MEDIUM)
+            .withDescription("Directory where the sink keeps, for each table, the id of its persistent stream and, for "
+                    + "each record it sent, its Zerobus offset and a hash of its event position. Required with "
+                    + "'delivery.guarantee=exactly-once'. Keep it next to the Debezium offsets, on storage that survives "
+                    + "a restart, and do not share it between Debezium Server instances.");
+
+    public static final Field EXACTLY_ONCE_RETAINED_RECORDS = Field.create("exactly.once.retained.records")
+            .withDisplayName("Exactly-once retained records")
+            .withType(ConfigDef.Type.INT)
+            .withDefault(100_000)
+            .withImportance(ConfigDef.Importance.LOW)
+            .withDescription("Maximum number of records per table whose Zerobus offset is kept. The sink keeps the records whose "
+                    + "source offsets are not committed yet, which the source can replay after a restart, and drops them once the "
+                    + "offsets are committed, so this must cover the records a table receives between two offset commits.");
+
+    public static final Field EXACTLY_ONCE_RESUME_TIMEOUT_MS = Field.create("exactly.once.resume.timeout.ms")
+            .withDisplayName("Exactly-once resume timeout")
+            .withType(ConfigDef.Type.INT)
+            .withDefault(180_000)
+            .withImportance(ConfigDef.Importance.LOW)
+            .withDescription("Time, in milliseconds, during which the sink keeps trying to resume a persistent stream that "
+                    + "the server still holds for an earlier session, for example after a crash.");
+
     private final String endpoint;
     private final String workspaceUrl;
     private final String clientId;
@@ -277,6 +345,10 @@ public class ZerobusChangeConsumerConfig {
     private final Integer flushTimeoutMs;
     private final int flushWarnThresholdMs;
     private final int metricsLogInterval;
+    private final boolean exactlyOnce;
+    private final String exactlyOnceStateDir;
+    private final int exactlyOnceRetainedRecords;
+    private final int exactlyOnceResumeTimeoutMs;
 
     public ZerobusChangeConsumerConfig(Configuration config) {
         this.endpoint = config.getString(ENDPOINT);
@@ -317,6 +389,29 @@ public class ZerobusChangeConsumerConfig {
                     + "; use 0 to disable the warning");
         }
         this.metricsLogInterval = config.getInteger(METRICS_LOG_INTERVAL);
+
+        // Rejected rather than defaulted: a misspelt 'exactly-once' must not silently run at-least-once.
+        final DeliveryGuarantee guarantee = DeliveryGuarantee.parse(config.getString(DELIVERY_GUARANTEE));
+        if (guarantee == null) {
+            throw new io.debezium.DebeziumException("Unsupported value '" + config.getString(DELIVERY_GUARANTEE) + "' for '"
+                    + DELIVERY_GUARANTEE.name() + "'; use '" + DeliveryGuarantee.AT_LEAST_ONCE.getValue() + "' or '"
+                    + DeliveryGuarantee.EXACTLY_ONCE.getValue() + "'");
+        }
+        this.exactlyOnce = guarantee == DeliveryGuarantee.EXACTLY_ONCE;
+        this.exactlyOnceStateDir = trimToNull(config.getString(EXACTLY_ONCE_STATE_DIR));
+        this.exactlyOnceRetainedRecords = config.getInteger(EXACTLY_ONCE_RETAINED_RECORDS);
+        this.exactlyOnceResumeTimeoutMs = config.getInteger(EXACTLY_ONCE_RESUME_TIMEOUT_MS);
+        if (exactlyOnce) {
+            if (exactlyOnceStateDir == null) {
+                throw new io.debezium.DebeziumException("'delivery.guarantee=exactly-once' requires '" + EXACTLY_ONCE_STATE_DIR.name() + "'");
+            }
+            if (exactlyOnceRetainedRecords <= 0) {
+                throw new io.debezium.DebeziumException("'" + EXACTLY_ONCE_RETAINED_RECORDS.name() + "' must be greater than 0");
+            }
+            if (exactlyOnceResumeTimeoutMs < 0) {
+                throw new io.debezium.DebeziumException("'" + EXACTLY_ONCE_RESUME_TIMEOUT_MS.name() + "' must not be negative");
+            }
+        }
     }
 
     private void validateEnvelopeOptions() {
@@ -440,5 +535,21 @@ public class ZerobusChangeConsumerConfig {
 
     public int getMetricsLogInterval() {
         return metricsLogInterval;
+    }
+
+    public boolean isExactlyOnce() {
+        return exactlyOnce;
+    }
+
+    public String getExactlyOnceStateDir() {
+        return exactlyOnceStateDir;
+    }
+
+    public int getExactlyOnceRetainedRecords() {
+        return exactlyOnceRetainedRecords;
+    }
+
+    public int getExactlyOnceResumeTimeoutMs() {
+        return exactlyOnceResumeTimeoutMs;
     }
 }

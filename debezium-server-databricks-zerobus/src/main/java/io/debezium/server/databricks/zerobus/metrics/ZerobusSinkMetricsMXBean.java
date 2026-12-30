@@ -26,6 +26,7 @@ public interface ZerobusSinkMetricsMXBean {
 
     String METRIC_TOTAL_RECORDS_INGESTED = "TotalRecordsIngested";
     String METRIC_TOTAL_RECORDS_SKIPPED = "TotalRecordsSkipped";
+    String METRIC_TOTAL_RECORDS_WITHOUT_EVENT_POSITION = "TotalRecordsWithoutEventPosition";
     String METRIC_TOTAL_ERRORS = "TotalErrors";
     String METRIC_TOTAL_FLUSHES = "TotalFlushes";
     String METRIC_TOTAL_INSERTS = "TotalInserts";
@@ -51,6 +52,14 @@ public interface ZerobusSinkMetricsMXBean {
      *         payloads, and events whose destination is not a fully qualified {@code catalog.schema.table})
      */
     long getTotalRecordsSkipped();
+
+    /**
+     * @return the total number of records that exactly-once delivery wrote without an event position, and therefore at
+     *         least once, not counting the records whose operation is {@code r}, which a snapshot read. A value that grows
+     *         while the connector streams means that it does not tell event positions, or that a transformation removes
+     *         them. Always {@code 0} for at-least-once delivery and for the REST and Kafka routes.
+     */
+    long getTotalRecordsWithoutEventPosition();
 
     /**
      * @return the total number of ingestion or flush failures observed

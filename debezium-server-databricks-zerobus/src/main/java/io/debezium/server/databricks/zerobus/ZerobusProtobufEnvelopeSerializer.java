@@ -9,6 +9,7 @@ import java.io.IOException;
 import java.util.Locale;
 import java.util.Map;
 
+import com.databricks.zerobus.PersistentStreamBuilder;
 import com.databricks.zerobus.StreamConfigurationOptions;
 import com.databricks.zerobus.ZerobusProtoStream;
 import com.databricks.zerobus.ZerobusSdk;
@@ -83,6 +84,11 @@ final class ZerobusProtobufEnvelopeSerializer implements ZerobusEnvelopeSerializ
                                                   String clientId, String clientSecret) {
         ZerobusProtoStream stream = sdk.createProtoStream(table, DESCRIPTOR_PROTO, clientId, clientSecret, options).join();
         return new ZerobusProtoStreamHandle(stream);
+    }
+
+    @Override
+    public ZerobusPersistentStreamHandle<byte[]> openPersistentStream(PersistentStreamBuilder builder, String streamId) {
+        return ZerobusPersistentStreamHandle.openProto(builder, DESCRIPTOR_PROTO, streamId);
     }
 
     private static FieldDescriptorProto field(String name, int number, FieldDescriptorProto.Type type) {
