@@ -6,7 +6,6 @@
 package io.debezium.server.redis;
 
 import static io.debezium.jdbc.JdbcConnection.patternBasedFactory;
-import static org.assertj.core.api.AssertionsForClassTypes.assertThat;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -78,15 +77,14 @@ public class RedisSchemaHistoryIT {
     }
 
     @Test
-    @FixFor("DBZ-4771")
+    @FixFor({ "DBZ-4771", "debezium/dbz#3410" })
     public void testSchemaHistoryIsSaved() {
         jedis = new Jedis(HostAndPort.from(RedisTestResourceLifecycleManager.getRedisContainerAddress()));
         TestUtils.awaitStreamLengthGte(jedis, STREAM_NAME, INIT_HISTORY_SIZE);
 
         final List<StreamEntry> entries = jedis.xrange(STREAM_NAME, (StreamEntryID) null, (StreamEntryID) null);
-        // If the test is run alone, number of entries in schema history is INIT_HISTORY_SIZE.
-        // If the whole test case is run, number of entries is INIT_HISTORY_SIZE + 1 as the is one more entry from testRedisConnectionRetry test.
-        assertThat(entries.size()).isIn(INIT_HISTORY_SIZE, INIT_HISTORY_SIZE + 1);
+        // If the whole test case is run, there are also one or more entries for the table created by testRedisConnectionRetry.
+        assertEquals(INIT_HISTORY_SIZE, entries.stream().filter(item -> !isRedisTestEntry(item)).count());
         assertTrue(entries.stream().anyMatch(item -> item.getFields().get("schema").contains("CREATE TABLE `customers`")));
     }
 
@@ -97,13 +95,14 @@ public class RedisSchemaHistoryIT {
     * 3. Bring Redis up again and make sure the database schema  has been written successfully
     */
     @Test
-    @FixFor("DBZ-4509")
+    @FixFor({ "DBZ-4509", "debezium/dbz#3410" })
     public void testRedisConnectionRetry() throws Exception {
         Testing.Print.enable();
 
         Jedis jedis = new Jedis(HostAndPort.from(RedisTestResourceLifecycleManager.getRedisContainerAddress()));
-        // wait until the db schema history is written for the first time
-        TestUtils.awaitStreamLengthGte(jedis, STREAM_NAME, 1);
+        // Wait until all initial schema history entries are written. If Redis is paused while one of them is being written,
+        // the write times out and is retried, and Redis stores the entry twice once it is unpaused.
+        TestUtils.awaitStreamLengthGte(jedis, STREAM_NAME, INIT_HISTORY_SIZE);
 
         // pause container
         Testing.print("Pausing container");
@@ -116,18 +115,24 @@ public class RedisSchemaHistoryIT {
         Testing.print("Table created");
         connection.close();
 
-        Testing.print("Sleeping for 2 seconds to flush records");
-        Thread.sleep(2000);
+        // Longer than the default Redis socket timeout (2000 ms), so that the write is retried
+        Testing.print("Sleeping for 3 seconds so that the schema history write times out");
+        Thread.sleep(3000);
         Testing.print("Unpausing container");
         RedisTestResourceLifecycleManager.unpause();
 
-        // wait until the db schema history is written for the first time
+        // wait until the redis_test table is written to the db schema history
         TestUtils.awaitStreamLengthGte(jedis, STREAM_NAME, INIT_HISTORY_SIZE + 1);
 
         final List<StreamEntry> entries = jedis.xrange(STREAM_NAME, (StreamEntryID) null, (StreamEntryID) null);
 
-        assertEquals(INIT_HISTORY_SIZE + 1, entries.size());
-        assertTrue(entries.get(INIT_HISTORY_SIZE).getFields().get("schema").contains("redis_test"));
+        // Redis may store the entry twice: it still runs the write that timed out once it is unpaused, and then the retried one.
+        assertTrue(entries.subList(0, INIT_HISTORY_SIZE).stream().noneMatch(RedisSchemaHistoryIT::isRedisTestEntry));
+        assertTrue(entries.subList(INIT_HISTORY_SIZE, entries.size()).stream().allMatch(RedisSchemaHistoryIT::isRedisTestEntry));
+    }
+
+    private static boolean isRedisTestEntry(StreamEntry entry) {
+        return entry.getFields().get("schema").contains("redis_test");
     }
 
     private JdbcConnection getMySqlConnection() {
