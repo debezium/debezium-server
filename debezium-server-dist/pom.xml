@@ -36,6 +36,7 @@
         <sink.instructlab.scope>compile</sink.instructlab.scope>
         <sink.fluss.scope>compile</sink.fluss.scope>
         <sink.jdbc.scope>compile</sink.jdbc.scope>
+        <sink.ydb.scope>compile</sink.ydb.scope>
         <sink.elasticsearch.scope>compile</sink.elasticsearch.scope>
         <sink.databricks-zerobus.scope>compile</sink.databricks-zerobus.scope>
 
@@ -189,6 +190,11 @@
         </dependency>
         <dependency>
             <groupId>io.debezium</groupId>
+            <artifactId>debezium-server-ydb</artifactId>
+            <scope>${sink.ydb.scope}</scope>
+        </dependency>
+        <dependency>
+            <groupId>io.debezium</groupId>
             <artifactId>debezium-server-elasticsearch</artifactId>
             <scope>${sink.elasticsearch.scope}</scope>
         </dependency>
@@ -304,6 +310,7 @@
                 <sink.instructlab.scope>test</sink.instructlab.scope>
                 <sink.fluss.scope>test</sink.fluss.scope>
                 <sink.jdbc.scope>test</sink.jdbc.scope>
+                <sink.ydb.scope>test</sink.ydb.scope>
                 <sink.elasticsearch.scope>test</sink.elasticsearch.scope>
                 <sink.databricks-zerobus.scope>test</sink.databricks-zerobus.scope>
             </properties>
@@ -479,6 +486,13 @@
             <id>sink-jdbc</id>
             <properties>
                 <sink.jdbc.scope>compile</sink.jdbc.scope>
+            </properties>
+        </profile>
+
+        <profile>
+            <id>sink-ydb</id>
+            <properties>
+                <sink.ydb.scope>compile</sink.ydb.scope>
             </properties>
         </profile>
 
